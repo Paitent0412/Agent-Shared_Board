@@ -1,0 +1,7 @@
+{
+  "title":"核对装配清单", "criteria":"核对单位并附相对路径",
+  "executors":["owner"], "decider":"owner", "reviewer":"owner",
+  "independent":false, "basis":"本机普通任务，由负责人自检",
+  "slots":1, "shared":1, "watchers":[],
+  "jobs":[{"job":"J1","minutes":20,"write":"清单","after":[]}]
+}

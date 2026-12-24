@@ -1,0 +1,513 @@
+"""AgentBoard · 单机领域服务。项目快照、事件和请求回执在同一 SQLite 事务提交。"""
+import hashlib
+import json
+import os
+import sqlite3
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from planner import evaluate
+
+OWNER = "owner"
+END = ("已完成", "已取消")
+STAGES = ("入库", "送达", "处理", "确认")
+
+
+class Refused(ValueError):
+    pass
+
+
+def require(ok, reason):
+    if not ok:
+        raise Refused(reason)
+
+
+def string(value, limit=4000):
+    require(isinstance(value, str) and 0 < len(value.strip()) <= limit, "文本为空或过长")
+    return value.strip()
+
+
+def amount(value):
+    require(type(value) is int and 0 <= value <= 10**12, "金额未知或超出范围，使用非负整数微元")
+    return value
+
+
+def packed(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def digest(value):
+    return hashlib.sha256(packed(value).encode()).hexdigest()
+
+
+def artifact(root, name):
+    require(isinstance(name, str) and name and not any(c in name for c in ":\\\0")
+            and all(s not in ("", ".", "..") and s.rstrip(" .") == s for s in name.split("/")),
+            "仅允许项目内相对路径，使用 / 分隔")
+    base = Path(root)
+    try:
+        target = (base / name).resolve(strict=True)
+        require(target.is_relative_to(base) and target.is_file(), "文件路径越界或无效")
+        with target.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    except (OSError, RuntimeError):
+        raise Refused("成果文件不可读或已缺失") from None
+
+
+def member(kind="人", grant="本机项目负责人", model=None, adapter=None, until=None):
+    return dict(kind=kind, grant=grant, model=model, adapter=adapter, until=until,
+                available=True, ready=0, authorized=True)
+
+
+def check_member(s, who):
+    m = s["members"].get(who)
+    require(m and m["authorized"] and m["available"] and m["grant"] and
+            (m["until"] is None or m["until"] > time.time()), "身份未授权、不可用或已过期")
+    return m
+
+
+def recommendation(s, t):
+    def role(who):
+        if not who:
+            return None
+        x = dict(s["members"][who], id=who)
+        if x["until"] is not None and x["until"] <= time.time():
+            x["available"] = False
+        return x
+    ids = [i for i in t["executors"] if role(i)["available"] and role(i)["authorized"]]
+    r = role(t["reviewer"])
+    if t["independent"] and r:
+        ids = [i for i in ids if i != r["id"]]
+    jobs = t["jobs"]
+    x = dict(rule="M07-1.0", goal=t["title"], criteria=t["criteria"], jobs=jobs,
+             data="仅本地", authorized=True, slots=t["slots"], shared={"limit":t["shared"]},
+             executors=ids, decision=role(t["decider"]), review=r if t["independent"] else None,
+             mandatory=t["independent"], linked=t["linked"], prepare=10, split=5, communication=5,
+             sync=5, integration=10, retest=5, review_minutes=5, deadline=t["deadline"],
+             budget=t["effort"], unit="虚拟点")
+    return dict(evaluate(x), snapshot=x)
+
+
+class Board:
+    def __init__(self, data):
+        self.home = Path(data).resolve()
+        self.db = self.home/"db"/"board.sqlite3"
+        self.db.parent.mkdir(parents=True, exist_ok=True)
+        (self.home/"config").mkdir(exist_ok=True)
+        with self.tx() as c:
+            c.executescript("""
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS projects(pid TEXT PRIMARY KEY, root TEXT UNIQUE, state TEXT);
+                CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, pid TEXT, task TEXT,
+                    actor TEXT, at REAL, action TEXT, detail TEXT);
+                CREATE INDEX IF NOT EXISTS timeline ON events(pid,seq);
+                CREATE TABLE IF NOT EXISTS receipts(pid TEXT, actor TEXT, rid TEXT, fingerprint TEXT,
+                    result TEXT, PRIMARY KEY(pid,actor,rid));
+            """)
+
+    @contextmanager
+    def tx(self, write=False):
+        c = sqlite3.connect(self.db, timeout=12, isolation_level=None)
+        c.row_factory = sqlite3.Row
+        try:
+            c.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield c
+            c.commit()
+        except BaseException:
+            c.rollback()
+            raise
+        finally:
+            c.close()
+
+    def register(self, pid, root, members=None, title=None, cap=None):
+        base = Path(root).resolve(strict=True)
+        require(base.is_dir() and os.access(base, os.R_OK | os.W_OK), "项目目录不可读写")
+        require(not (self.home.is_relative_to(base) or base.is_relative_to(self.home)), "数据目录与项目重叠")
+        require((base/"Workflow").resolve().is_relative_to(base), "Workflow 路径越界")
+        members = {**(members or {}), OWNER:member()}
+        for key, m in members.items():
+            string(key, 64)
+            require(m["kind"] in ("Agent", "人") and m["grant"] and
+                    (m["kind"]=="人" or (m["model"] and m["adapter"] and m["until"])), "主体资料不完整")
+        state = dict(id=pid, title=title or base.name, members=members, tasks={}, messages=[],
+                     cursor={}, heartbeats={}, calls=[], cap=None if cap is None else amount(cap),
+                     paused=False, decisions=[], proposals=[], knowledge=[], files=[])
+        with self.tx(True) as c:
+            for row in c.execute("SELECT root FROM projects"):
+                other = Path(row["root"])
+                require(not (base.is_relative_to(other) or other.is_relative_to(base)), "项目目录重叠")
+            c.execute("INSERT INTO projects VALUES(?,?,?)", (pid,str(base),packed(state)))
+        return pid
+
+    def load(self, c, project, actor):
+        row = c.execute("SELECT root,state FROM projects WHERE pid=?", (project,)).fetchone()
+        require(row, "项目不存在或无权限")
+        s = json.loads(row["state"])
+        check_member(s, actor)
+        return s, row["root"]
+
+    def snapshot(self, project, actor=OWNER, after=0, task=None):
+        with self.tx() as c:
+            s, root = self.load(c, project, actor)
+            allowed = {i for i,t in s["tasks"].items() if actor in t["members"]}
+            if task:
+                require(task in allowed, "无权读取该任务")
+                allowed = {task}
+            s["tasks"] = {k:v for k,v in s["tasks"].items() if k in allowed}
+            for kind in ("knowledge","files","decisions","proposals","messages","calls"):
+                s[kind] = [x for x in s[kind] if x["task"] in allowed]
+            s["messages"] = [m for m in s["messages"] if actor in (OWNER,m["sender"],m["to"])]
+            for f in s["files"]:
+                try:
+                    f["integrity"] = "一致" if artifact(root,f["path"]) == f["sha256"] else "已替换"
+                except Refused:
+                    f["integrity"] = "缺失或越界"
+            s["cursor"] = s["cursor"].get(actor,0)
+            s["online"] = [k for k,v in s.pop("heartbeats").items() if time.time()-v < 35]
+            s["me"] = actor
+            s["events"] = []
+            for row in c.execute("SELECT * FROM events WHERE pid=? AND seq>? ORDER BY seq",(project,after)):
+                e = dict(row)
+                e["detail"] = json.loads(e["detail"])
+                if e["task"] and e["task"] not in allowed:
+                    continue
+                if actor not in (OWNER,e["actor"]) and e["detail"].get("private") not in (None,actor):
+                    continue
+                s["events"].append(e)
+            return s
+
+    def apply(self, project, actor, action, data, rid=None, session="local", *, internal=False):
+        rid = string(rid or uuid.uuid4().hex,128)
+        fp = digest([action,data])
+        with self.tx(True) as c:
+            s, root = self.load(c, project, actor)
+            prev = c.execute("SELECT * FROM receipts WHERE pid=? AND actor=? AND rid=?",
+                             (project,actor,rid)).fetchone()
+            if prev:
+                require(prev["fingerprint"]==fp, "请求编号已用于其他内容")
+                return json.loads(prev["result"])
+            if action == "heartbeat":
+                s["heartbeats"][actor] = time.time()
+                result = {}
+            else:
+                cmd = Operation(s,root,actor,session,internal)
+                result = cmd.run(action,data)
+                detail = dict(cmd.audit, session=session, result=result)
+                c.execute("INSERT INTO events(pid,task,actor,at,action,detail) VALUES(?,?,?,?,?,?)",
+                          (project,cmd.key,actor,time.time(),action,packed(detail)))
+                c.execute("INSERT INTO receipts VALUES(?,?,?,?,?)",(project,actor,rid,fp,packed(result)))
+            c.execute("UPDATE projects SET state=? WHERE pid=?", (packed(s),project))
+            return result
+
+    def invoke(self, project, actor, task, bound, provider, call_id, session, *, retry_of=None):
+        """仅受信运行程序持有此入口。未知结果保留待核账，不重放外部调用。"""
+        info = dict(task=task, bound=bound, id=call_id, retry_of=retry_of)
+        result = self.apply(project,actor,"reserve",info,session=session,internal=True)
+        require(result["status"]=="在途", result.get("reason","停派"))
+        # 在实际派发的事务内重查上限，覆盖预检后用户调低预算的情况。
+        dispatch = self.apply(project,actor,"start",dict(task=task,id=call_id),session=session,internal=True)
+        require(dispatch["status"]=="已发送",dispatch.get("reason","停派"))
+        output, actual, usage = provider()
+        receipt = self.apply(project,actor,"settle",dict(task=task,id=call_id,actual=actual,usage=usage),
+                             session=session,internal=True)
+        require(receipt["status"]=="已结算","费用待核账，结果暂不释放")
+        return output
+
+class Operation:
+    def __init__(self, state, root, actor, session, internal):
+        self.s, self.root, self.a = state, root, actor
+        self.session, self.internal = session, internal
+        self.audit, self.key = {}, None
+        self.tasks = state["tasks"]
+
+    def owner(self):
+        require(self.a==OWNER, "仅项目负责人可执行")
+
+    def signer(self, t, role):
+        require(self.a==t[role], "未获该任务的签署授权")
+        m = check_member(self.s,self.a)
+        return dict(id=self.a, kind=m["kind"], grant=m["grant"], model=m["model"],
+                    adapter=m["adapter"], session=self.session, at=time.time(), version=t["version"])
+
+    def active(self, t, d):
+        require(t["state"]=="执行中" and t["holder"]==self.a and t["epoch"]==d.get("epoch")
+                and t["lease"]>time.time(), "无有效执行权或代次已过期")
+
+    def create(self, d):
+        self.owner()
+        key = self.key = f"T{len(self.tasks)+1:03}"
+        parent = d.get("parent") or None
+        deps = list(dict.fromkeys(d.get("depends",[])))
+        require(all(i in self.tasks for i in deps), "前置任务不存在")
+        if parent:
+            require(parent in self.tasks and self.tasks[parent]["state"] not in (*END,"待审查","待验收"),
+                    "父卡不存在或已冻结")
+            def ancestors(i):
+                if not i:
+                    return set()
+                return {i} | ancestors(self.tasks[i]["parent"])
+            require(not ancestors(parent).intersection(deps), "父子依赖成环")
+        people = list(dict.fromkeys(d.get("executors",[OWNER])))
+        require(people, "至少指定一名执行者")
+        decider, reviewer = d.get("decider",OWNER), d.get("reviewer",OWNER)
+        members = sorted({*people,OWNER,decider,reviewer,*d.get("watchers",[])})
+        require(all(k in self.s["members"] for k in members), "存在未登记身份")
+        independent = bool(d.get("independent",False))
+        jobs = d.get("jobs") or [dict(job="J1",write="文稿",minutes=20,after=[])]
+        seen = set()
+        for j in jobs:
+            require(j["job"] not in seen and set(j["after"]) <= seen and j["write"] and
+                    type(j["minutes"]) is int and 0 < j["minutes"] <= 100000, "工时或依赖无效")
+            seen.add(j["job"])
+        t = dict(id=key,title=string(d["title"],120),criteria=string(d.get("criteria","逐项核对成果")),
+                 parent=parent,depends=deps,state="待评估",epoch=0,holder=None,lease=0,
+                 executors=people,decider=decider,reviewer=reviewer,members=members,
+                 independent=independent,basis=string(d.get("basis","本机普通任务，允许自检") if not independent
+                                                      else d.get("basis","必须排除全部执行贡献者")),
+                 extra=d.get("extra",[]),version=0,contributors=[],jobs=jobs,slots=d.get("slots",1),
+                 shared=d.get("shared",1),linked=bool(d.get("linked")),deadline=d.get("deadline",1440),
+                 effort=d.get("effort",10000),cap=None,paused=False,reason="",frozen=None,
+                 current=None,progress="尚未开始",created=time.time(),signatures=[])
+        require(set(t["extra"]) <= {"不同型号","不同会话"} and (independent or not t["extra"]), "加严规则无效")
+        for field in ("slots","shared","deadline","effort"):
+            amount(t[field])
+        self.tasks[key] = t
+        self.plan(t)
+        self.audit.update(basis=t["basis"], plan=t["plan"]["mode"])
+        return dict(task=key, state=t["state"])
+
+    def plan(self,t):
+        t["plan"] = recommendation(self.s,t)
+        t["mode"] = t["plan"]["mode"]
+        t["state"] = "等待处理" if t["mode"]=="等待" else "待认领"
+
+    def decision(self,t):
+        return t["current"] or (self.tasks[t["parent"]]["current"] if t["parent"] else None)
+
+    def freeze(self,t):
+        children = [x for x in self.tasks.values() if x["parent"]==t["id"]]
+        require(all(x["state"]=="已完成" for x in children),"必需子任务尚未验收")
+        refs = []
+        for child in children:
+            require(self.freeze(child)==child["frozen"],"子任务版本已变化")
+            refs.append(child["frozen"])
+        for f in self.s["files"]:
+            if f["task"]==t["id"] and f["version"]==t["version"]:
+                require(artifact(self.root,f["path"])==f["sha256"],"成果摘要不符")
+                require(f["decision"]==self.decision(t),"成果依据的决定已失效")
+                refs.append(f["sha256"])
+        return digest([t["id"], t["version"], self.decision(t), t["submission"], refs])
+
+    def message(self, op, t, d):
+        box, a = self.s["messages"], self.a
+        if op=="post":
+            to = d["to"]
+            require(to in t["members"], "收件人未授权")
+            parent = d.get("reply")
+            seq = len(box)+1
+            thread = seq
+            if parent:
+                original = self.find(box,parent)
+                require(a in (original["to"],original["sender"],OWNER), "无权回复")
+                thread = original["thread"]
+            question = bool(d.get("question"))
+            item = dict(id=seq,task=self.key,sender=a,to=to,body=string(d["body"]),
+                        thread=thread,reply=parent,assignee=to if question else None,
+                        resolved=False,stage=0,at=time.time())
+            box.append(item)
+            self.audit["private"] = to
+            return dict(message=seq,thread=thread,stage=STAGES[0])
+        m = self.find(box,d["id"])
+        require(m["to"]==a, "仅收件人可回执")
+        self.audit["private"] = m["sender"]
+        if op=="resolve":
+            require(m["assignee"]==a and m["stage"]>=2 and not m["resolved"],"须先处理问题")
+            m["resolved"] = True
+        else:
+            require(m["stage"]+1==d["stage"]<=3, "不可跳过或重复回执")
+            m["stage"] += 1
+            if m["stage"]==3:
+                upto = 0
+                for row in box:
+                    if row["to"]==a:
+                        if row["stage"]<3:
+                            break
+                        upto = row["id"]
+                self.s["cursor"][a] = upto
+        return dict(message=m["id"],stage=STAGES[m["stage"]],resolved=m["resolved"])
+
+    def find(self,items,key):
+        row = next((i for i in items if i["id"]==key and i["task"]==self.key),None)
+        require(row,"目标不在此任务")
+        return row
+
+    def check_limit(self,t,bound):
+        require(not self.s["paused"] and not t["paused"] and t["state"] not in END,"任务已暂停或结束")
+        used = [x for x in self.s["calls"] if x["status"]=="已结算"]
+        floors = []
+        if self.s["cap"] is not None:
+            floors.append(self.s["cap"]-sum(x["actual"] for x in used))
+        if t["cap"] is not None:
+            floors.append(t["cap"]-sum(x["actual"] for x in used if x["task"]==self.key))
+        require(floors, "未配置限额")
+        require(min(floors)>0 and bound<=min(floors),"余额不足或达到限额")
+
+    def finance(self,op,t,d):
+        s = self.s
+        if op in ("pause","limit"):
+            self.owner()
+            target = t or s
+            name = "paused" if op=="pause" else "cap"
+            value = d["value"]
+            if op=="limit":
+                amount(value)
+            else:
+                require(type(value) is bool,"暂停参数无效")
+            self.audit["previous"] = target[name]
+            target[name] = value
+            return {name:value}
+        require(self.internal,"不接受客户端直接入账")
+        calls = s["calls"]
+        if op=="reserve":
+            require(not any(x["id"]==d["id"] for x in calls),"调用编号已用，禁止重发")
+            row = dict(id=d["id"],task=self.key,bound=d.get("bound"),retry_of=d.get("retry_of"),
+                       actor=self.a,actual=None,status="在途")
+            try:
+                if d.get("retry_of"):
+                    prev = self.find(calls,d["retry_of"])
+                    require(prev["actor"]==self.a and prev["status"] in ("已结算","拒绝"),"原请求未核清")
+                bound = amount(row["bound"])
+                require(not any(x["status"] in ("在途","已发送","待核账") for x in calls),"在途或待核账，禁止并发")
+                self.check_limit(t,bound)
+            except Refused as exc:
+                row.update(status="拒绝",reason=str(exc))
+            calls.append(row)
+            return row.copy()
+        row = self.find(calls,d["id"])
+        require(row["actor"]==self.a,"调用身份不符")
+        if op=="start":
+            require(row["status"]=="在途","调用已开始或停派")
+            try:
+                self.check_limit(t,row["bound"])
+                row["status"]="已发送"
+            except Refused as exc:
+                row.update(status="拒绝",reason=str(exc))
+        else:
+            require(row["status"]=="已发送","调用状态不符")
+            cost = d["actual"]
+            if type(cost) is not int or not 0<=cost<=row["bound"]:
+                row["status"]="待核账"
+            else:
+                row.update(status="已结算",actual=cost,usage=d["usage"])
+        return row.copy()
+    def run(self,op,d):
+        s,a = self.s,self.a
+        if op=="create":
+            return self.create(d)
+        self.key = d.get("task")
+        t = self.tasks.get(self.key)
+        if op in ("limit","pause") and self.key is None:
+            return self.finance(op,None,d)
+        require(t and a in t["members"],"任务不存在或无权访问")
+        state = t["state"]
+        if op in ("reserve","start","settle","limit","pause"):
+            return self.finance(op,t,d)
+        if op in ("post","receipt","resolve"):
+            return self.message(op,t,d)
+        require(state not in END, "任务已终止")
+        require(op in ("cancel","block") or not (s["paused"] or t["paused"]), "已暂停")
+        if op=="propose":
+            row = dict(task=self.key,id=len(s["proposals"])+1,by=a,body=string(d["body"]),status="提案")
+            s["proposals"].append(row)
+            return dict(proposal=row["id"])
+        if op in ("approve","reject"):
+            require(state not in ("待审查","待验收"),"版本已冻结")
+            sig = self.signer(t,"decider")
+            p = self.find(s["proposals"],d["proposal"])
+            require(p["status"]=="提案","该提案已经裁决")
+            p.update(status="通过" if op=="approve" else "驳回",signature=sig)
+            if op=="approve":
+                key = f"D{len(s['decisions'])+1:03}"
+                version = 1+sum(x["task"]==self.key for x in s["decisions"])
+                row = dict(task=self.key,id=key,version=version,proposal=p["id"],body=p["body"],
+                           replaces=t["current"],signer=sig)
+                s["decisions"].append(row)
+                t["current"] = key
+                s["knowledge"].append(dict(id=len(s["knowledge"])+1,task=self.key,source=key,
+                                           scope=self.key,version=version,body=p["body"]))
+            return dict(proposal=p["id"],status=p["status"],decision=t["current"])
+        if op=="override":
+            self.owner()
+            require(state=="待认领" and any(c["mode"]==d["mode"] and
+                all(r in ("历时较长","同耗时优先低成本和少人") for r in c["reasons"])
+                for c in t["plan"]["candidates"]), "不可选择不合规方案")
+            self.audit.update(previous=t["mode"],reason=string(d["reason"]))
+            t["mode"] = d["mode"]
+            return dict(mode=t["mode"])
+        if op=="claim":
+            require(state=="待认领" and a in t["executors"],"不可认领")
+            require(not t["independent"] or a!=t["reviewer"],"不得复核自己的成果")
+            require(all(self.tasks[k]["state"]=="已完成" for k in t["depends"]),"前置未完成")
+            check_member(s,t["reviewer"])
+            check_member(s,t["decider"])
+            t.update(state="执行中",holder=a,epoch=t["epoch"]+1,lease=time.time()+86400,
+                     version=t["version"]+1,reason="",progress="已认领")
+            t["contributors"].append(dict(id=a,session=self.session,model=s["members"][a]["model"]))
+        elif op=="cancel":
+            self.owner()
+            t.update(state="已取消",epoch=t["epoch"]+1,holder=None,lease=0,reason=string(d["reason"]))
+        elif op=="reopen":
+            self.owner()
+            require(state in ("退回","已阻塞","等待处理","执行中"),"当前状态不可重排")
+            self.audit["reason"]=string(d["reason"])
+            t.update(epoch=t["epoch"]+1,holder=None,lease=0,frozen=None,state="待评估")
+            self.plan(t)
+        elif op in ("block","submit","file","progress"):
+            self.active(t,d)
+            if op=="file":
+                sha = artifact(self.root,d["path"])
+                require(not any(f["task"]==self.key and f["version"]==t["version"]
+                            and f["path"]==d["path"] for f in s["files"]), "该版本已登记此路径")
+                row = dict(task=self.key,id=len(s["files"])+1,path=d["path"],sha256=sha,
+                           author=a,version=t["version"],decision=self.decision(t),
+                           scope=self.key,source=string(d.get("source","执行者提交")))
+                s["files"].append(row)
+                return row
+            if op=="progress":
+                t["progress"]=string(d["body"])
+            elif op=="block":
+                t.update(state="已阻塞",reason=string(d["reason"]),holder=None,epoch=t["epoch"]+1,lease=0)
+            else:
+                t["submission"]=string(d["body"])
+                t["frozen"]=self.freeze(t)
+                t.update(state="待审查",lease=0,holder=None,progress="已冻结")
+                self.audit["frozen"]=t["frozen"]
+        elif op in ("review","accept","return"):
+            require(state in ("待审查","待验收") and t["frozen"]==d.get("frozen"),"未冻结或版本不符")
+            sig = self.signer(t,"reviewer")
+            def contributors(item):
+                return item["contributors"]+[v for child in self.tasks.values()
+                    if child["parent"]==item["id"] for v in contributors(child)]
+            people = contributors(t)
+            if t["independent"]:
+                require(all(p["id"]!=a for p in people),"执行者不得独立签署")
+                for key, field in (("不同型号","model"),("不同会话","session")):
+                    if key in t["extra"]:
+                        require(sig[field] and all(p[field] and p[field]!=sig[field] for p in people),
+                                "不满足复核加严规则")
+            sig.update(action=op,independent=t["independent"],basis=t["basis"],contributors=people,
+                       reason=string(d["reason"]),frozen=t["frozen"])
+            if op=="return":
+                t.update(state="退回",reason=sig["reason"])
+            else:
+                require(self.freeze(t)==t["frozen"],"版本已变更")
+                require(state==("待审查" if op=="review" else "待验收"),"请先审查再验收")
+                require(not any(m["task"]==self.key and m["assignee"] and not m["resolved"]
+                                for m in s["messages"]),"有未解决问题")
+                t["state"]="待验收" if op=="review" else "已完成"
+            t["signatures"].append(sig)
+            self.audit["frozen"] = t["frozen"]
+        else:
+            raise Refused("未知操作")
+        return dict(task=self.key,state=t["state"],epoch=t["epoch"],version=t["version"],frozen=t["frozen"])

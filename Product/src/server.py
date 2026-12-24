@@ -1,0 +1,137 @@
+"""仅监听回环地址。每个令牌绑定到单一项目、身份及进程会话。"""
+import argparse
+import json
+import os
+import secrets
+import sys
+import threading
+import urllib.parse
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from board import Board, OWNER, Refused, require, packed, digest
+
+WEB = Path(__file__).resolve().parent/"web"
+
+
+class Service(ThreadingHTTPServer):
+    def __init__(self, board, pid, port=0):
+        self.board = board
+        self.pid = pid
+        self.keys = {}
+        self.changed = threading.Condition()
+        self.revision = 0
+        super().__init__(("127.0.0.1",port), Handler)
+
+    def issue(self, actor, session):
+        key = secrets.token_urlsafe(32)
+        self.keys[key]=(actor,session)
+        return key
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.server_port}"
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self,*args):
+        pass
+
+    def send(self, obj, status=200, mime="application/json; charset=utf-8"):
+        raw = obj if isinstance(obj,bytes) else packed(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type",mime)
+        self.send_header("Content-Length",str(len(raw)))
+        self.send_header("Cache-Control","no-store")
+        self.send_header("Content-Security-Policy","default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("X-Content-Type-Options","nosniff")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def dispatch(self):
+        s = self.server
+        try:
+            require(self.headers.get("Host")==s.url[7:] and self.headers.get("Origin",s.url)==s.url,
+                    "仅接受本机同源请求")
+            route = urllib.parse.urlsplit(self.path)
+            if self.command=="GET" and route.path in ("/","/app.js","/style.css"):
+                file = route.path[1:] or "index.html"
+                mime = {"index.html":"text/html","app.js":"text/javascript","style.css":"text/css"}[file]
+                return self.send((WEB/file).read_bytes(),mime=mime+"; charset=utf-8")
+            auth = self.headers.get("Authorization","")
+            require(auth.startswith("Bearer ") and auth[7:] in s.keys,"请使用启动器打开工作台")
+            actor,session = s.keys[auth[7:]]
+            args = dict(urllib.parse.parse_qsl(route.query))
+            require(args.get("project",s.pid)==s.pid,"跨项目请求被拒绝")
+            if self.command=="GET" and route.path=="/api/board":
+                with s.changed:
+                    if args.get("wait")==str(s.revision):
+                        s.changed.wait(timeout=10)
+                    rev=s.revision
+                state=s.board.snapshot(s.pid,actor,int(args.get("after",0)),args.get("task"))
+                return self.send(dict(state,revision=rev))
+            require(self.command=="POST" and route.path=="/api/cmd","接口不存在")
+            size=int(self.headers.get("Content-Length","0"))
+            require(0<size<=128000 and self.headers.get_content_type()=="application/json","只接受小型 JSON")
+            body = json.loads(self.rfile.read(size))
+            require(body.get("project",s.pid)==s.pid,"跨项目请求被拒绝")
+            result=s.board.apply(s.pid,actor,body["action"],body.get("data",{}),
+                                 body["rid"],session=session)
+            if body["action"]!="heartbeat":
+                with s.changed:
+                    s.revision+=1
+                    s.changed.notify_all()
+            self.send(result)
+        except Refused as exc:
+            self.send({"error":str(exc)},409)
+        except (ValueError,KeyError,TypeError,AttributeError,IndexError):
+            self.send({"error":"请求格式无效"},400)
+        except (ConnectionError,TimeoutError):
+            return
+
+    do_GET = dispatch
+    do_POST = dispatch
+
+
+def main():
+    p=argparse.ArgumentParser(description="本机单用户 Agent 共享留言板")
+    p.add_argument("--root",type=Path,help="受管项目根目录")
+    p.add_argument("--data",type=Path,default=Path(os.environ.get("LOCALAPPDATA",Path.home()))/"AgentBoard")
+    p.add_argument("--port",type=int,default=0)
+    p.add_argument("--no-browser",action="store_true")
+    args=p.parse_args()
+    if not args.root:
+        from tkinter import Tk, filedialog
+        app=Tk()
+        app.withdraw()
+        selection=filedialog.askdirectory(title="选择受管项目根目录",mustexist=True)
+        app.destroy()
+        if not selection:
+            return
+        args.root=Path(selection)
+    root=args.root.resolve(strict=True)
+    if any(x.name.casefold()=="workflow" for x in args.data.resolve().parents) or args.data.name.casefold()=="workflow":
+        p.error("正式数据目录必须独立于 Workflow")
+    if args.data.resolve().is_relative_to(Path(__file__).resolve().parents[1]):
+        p.error("数据库不能放入产品源码目录")
+    board=Board(args.data)
+    pid=digest(os.path.normcase(str(root)))[:20]
+    with board.tx() as db:
+        exists=db.execute("SELECT 1 FROM projects WHERE pid=?",(pid,)).fetchone()
+    if not exists:
+        board.register(pid,root)
+    with Service(board,pid,args.port) as service:
+        url=service.url+"/#"+service.issue(OWNER,secrets.token_hex(8))
+        if args.no_browser:
+            print(url,flush=True)
+        else:
+            webbrowser.open(url)
+        print("工作台仅在本机运行。按 Ctrl+C 停止。",flush=True)
+        try:
+            service.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__=="__main__":
+    main()
