@@ -1,5 +1,6 @@
 """回环服务验收，凭据只存在于进程内。"""
 import json
+import hashlib
 import os
 import sys
 import tempfile
@@ -75,6 +76,23 @@ class Interface(unittest.TestCase):
         self.assertEqual(s["decisions"][-1]["replaces"],first)
         self.assertEqual(s["knowledge"][-1]["version"],2)
         self.assertRaises(ValueError,self.a.send,"submit",self.t,body="stale",epoch=1)
+
+    def test_integration_scope_and_replay(self):
+        parent=self.owner.send("create",title="集成",executors=["a"],reviewer="b",
+                               independent=True,resources={"unit":"text"})["task"]
+        child=self.owner.send("create",title="分支",parent=parent,writes=["unit"],executors=["a"])["task"]
+        self.a.send("claim",child)
+        data=dict(epoch=1,base=dict(version=0,sha256=None),decision=None,resource="unit",
+                  sha256=hashlib.sha256(b"mm").hexdigest())
+        draft=self.a.send("stage",child,content="mm",**data)
+        self.assertNotIn("content",self.b.read()["workspaces"][parent]["unit"]["drafts"][0])
+        self.assertFalse(self.out.read()["workspaces"])
+        self.assertRaises(ValueError,self.b.send,"merge",child,draft=draft["draft"],**data)
+        for _ in range(2):
+            self.a.send("merge",child,draft=draft["draft"],request_id="merge",**data)
+        resource=self.b.read()["workspaces"][parent]["unit"]
+        self.assertEqual(len(resource["versions"]),1)
+        self.assertEqual(resource["drafts"][0]["content"],"mm")
 
     def test_t5_internal_receipt_stays_private(self):
         self.owner.send("limit",self.t,value=1000)

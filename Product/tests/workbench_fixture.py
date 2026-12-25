@@ -28,8 +28,8 @@ def task(title, actor=me, **fields):
     return do("create",title=title,executors=[actor],watchers=[a,b],**fields)["task"]
 
 
-def submit(t, actor=me):
-    do("submit",t,actor,epoch=1,body="已核对换算结果与字段定义，见成果文件。")
+def submit(t, actor=me, epoch=1):
+    do("submit",t,actor,epoch=epoch,body="已核对换算结果与字段定义，见成果文件。")
 
 
 def message(t, sender, to, body, stage, **extra):
@@ -62,10 +62,15 @@ do("claim",t,a)
 for text in ("以毫米记录长度。","单位统一为米，字段名 length_m。"):
     p=do("propose",t,a,body=text)
     do("approve",t,proposal=p["proposal"])
-do("file",t,a,path="单位换算说明.md",epoch=1,source="协议核对结果")
+notices=board.snapshot("ui")["tasks"][t]["notices"]
+for recipient,mid in notices.items():
+    for stage in (1,2,3):
+        do("receipt",t,recipient,id=mid,stage=stage)
+epoch=do("claim",t,a)["epoch"]
+do("file",t,a,path="单位换算说明.md",epoch=epoch,source="协议核对结果")
 do("limit",t,value=20_000_000)
 do("propose",t,a,body="冻结后不可裁决的备用方案")
-submit(t,a)
+submit(t,a,epoch)
 m=message(t,a,me,"字段缺少单位，建议升到 v2。",2)
 message(t,me,a,"同意，请按 v2 实现。",3,reply=m)
 message(blocked,b,me,"缺少写入授权，无法继续。",1,question=True)
@@ -78,7 +83,7 @@ for bound,key in ((25_000_000,"2"),(1_500_000,"3")):
 # 仅平移测试数据的显示时间，让六条消息分布在 45 分钟内。
 with board.tx(True) as c:
     state,_=board.load(c,"ui",me)
-    for msg,ago in zip(state["messages"],(40,32,25,17,11,3)):
+    for msg,ago in zip(state["messages"],(61,60,40,32,25,17,11,3),strict=True):
         msg["at"]=time.time()-60*ago
     c.execute("UPDATE projects SET state=? WHERE pid=?", (packed(state),"ui"))
 with Service(board,"ui") as server:

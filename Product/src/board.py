@@ -8,6 +8,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from planner import evaluate
+from integration import Refused, require, Workspace, validate_graph
 
 OWNER = "owner"
 END = ("已完成", "已取消")
@@ -32,15 +33,6 @@ def restrict_finance(state, actor):
         plan.pop("snapshot", None)
         for candidate in plan["candidates"]:
             candidate.pop("cost", None)
-
-
-class Refused(ValueError):
-    pass
-
-
-def require(ok, reason):
-    if not ok:
-        raise Refused(reason)
 
 
 def string(value, limit=4000):
@@ -174,12 +166,16 @@ class Board:
             if task:
                 require(task in allowed, "无权读取该任务")
                 allowed = {task}
+            Workspace.visible(s, allowed, actor)
             s["tasks"] = {k:v for k,v in s["tasks"].items() if k in allowed}
             for kind in ("knowledge","files","decisions","proposals","messages","calls"):
                 s[kind] = [x for x in s[kind] if x["task"] in allowed]
             s["messages"] = [m for m in s["messages"] if actor in (OWNER,m["sender"],m["to"])]
             if actor != OWNER:
                 restrict_finance(s, actor)
+                for t in s["tasks"].values():
+                    if "notices" in t:
+                        t["notices"]={k:v for k,v in t["notices"].items() if k==actor}
             for f in s["files"]:
                 try:
                     f["integrity"] = "一致" if artifact(root,f["path"]) == f["sha256"] else "已替换"
@@ -258,7 +254,8 @@ class Operation:
                     adapter=m["adapter"], session=self.session, at=time.time(), version=t["version"])
 
     def active(self, t, d):
-        require(t["state"]=="执行中" and t["holder"]==self.a and t["epoch"]==d.get("epoch")
+        require(t["state"]=="执行中" and t["holder"]==self.a and type(d.get("epoch")) is int
+                and t["epoch"]==d["epoch"]
                 and t["lease"]>time.time(), "无有效执行权或代次已过期")
 
     def create(self, d):
@@ -266,15 +263,11 @@ class Operation:
         key = self.key = f"T{len(self.tasks)+1:03}"
         parent = d.get("parent") or None
         deps = list(dict.fromkeys(d.get("depends",[])))
+        require(key not in deps, "前置依赖成环")
         require(all(i in self.tasks for i in deps), "前置任务不存在")
         if parent:
             require(parent in self.tasks and self.tasks[parent]["state"] not in (*END,"待审查","待验收"),
                     "父卡不存在或已冻结")
-            def ancestors(i):
-                if not i:
-                    return set()
-                return {i} | ancestors(self.tasks[i]["parent"])
-            require(not ancestors(parent).intersection(deps), "父子依赖成环")
         people = list(dict.fromkeys(d.get("executors",[OWNER])))
         require(people, "至少指定一名执行者")
         decider, reviewer = d.get("decider",OWNER), d.get("reviewer",OWNER)
@@ -299,7 +292,12 @@ class Operation:
         require(set(t["extra"]) <= {"不同型号","不同会话"} and (independent or not t["extra"]), "加严规则无效")
         for field in ("slots","shared","deadline","effort"):
             amount(t[field])
+        inherit = d.get("inherit", True)
+        require(type(inherit) is bool, "继承决定须为布尔值")
+        t.update(inherit=inherit, notices={}, history=[])
         self.tasks[key] = t
+        validate_graph(self.tasks)
+        Workspace(self).configure(t,d)
         self.plan(t)
         self.audit.update(basis=t["basis"], plan=t["plan"]["mode"])
         return dict(task=key, state=t["state"])
@@ -310,9 +308,56 @@ class Operation:
         t["state"] = "等待处理" if t["mode"]=="等待" else "待认领"
 
     def decision(self,t):
-        return t["current"] or (self.tasks[t["parent"]]["current"] if t["parent"] else None)
+        while not t["current"] and t["parent"] and t.get("inherit", True):
+            t = self.tasks[t["parent"]]
+        return t["current"]
+
+    def invalidate(self, before, key):
+        # 版本替代先撤销受影响的执行权，再沿依赖和汇合边传播。
+        affected = {i for i,t in self.tasks.items() if before[i] != self.decision(t)
+                    and t["state"]!="已取消"}
+        pending = list(affected)
+        while pending:
+            i = pending.pop()
+            t = self.tasks[i]
+            for k,other in self.tasks.items():
+                if k in affected or other["state"]=="已取消":
+                    continue
+                if (i in other["depends"] and t["state"]=="已完成" or
+                        k==t["parent"] and other["state"] in ("已完成","待审查","待验收")):
+                    affected.add(k)
+                    pending.append(k)
+        for i in sorted(affected):
+            t = self.tasks[i]
+            prior = before[i]
+            # 首次决定可直接用于尚无成果的活动任务。
+            files = [f for f in self.s["files"] if f["task"]==i and f["decision"]==prior]
+            if prior is None and not files and not t.get("writes") and not t["frozen"] and i==self.key:
+                continue
+            if prior is None and not t["version"]:
+                continue
+            for f in files:
+                f.setdefault("obsolete",key)
+            Workspace(self).obsolete(t,key)
+            if t["version"]:
+                t.setdefault("history",[]).append(dict(version=t["version"],decision=prior,
+                    frozen=t["frozen"],submission=t.pop("submission",None),obsolete=key))
+                t.update(epoch=t["epoch"]+1,holder=None,lease=0,frozen=None,
+                         reason="决定或前置成果变化，须重新核验",progress="待复查")
+            self.plan(t)
+            t.setdefault("notices",{}).clear()
+            for who in sorted(set(t["executors"]+[t["reviewer"]])):
+                body = "依据变更，请补读并确认。"
+                if self.decision(t)==key and who in self.tasks[self.key]["members"]:
+                    body += key+" "+self.s["decisions"][-1]["body"]
+                box=self.s["messages"]
+                mid=len(box)+1
+                box.append(dict(id=mid,task=i,sender=self.a,to=who,body=body,
+                    thread=mid,reply=None,assignee=None,resolved=False,stage=0,at=time.time()))
+                t["notices"][who]=mid
 
     def freeze(self,t):
+        require(all(self.tasks[k]["state"]=="已完成" for k in t["depends"]),"前置成果已失效")
         children = [x for x in self.tasks.values() if x["parent"]==t["id"]]
         require(all(x["state"]=="已完成" for x in children),"必需子任务尚未验收")
         refs = []
@@ -322,8 +367,9 @@ class Operation:
         for f in self.s["files"]:
             if f["task"]==t["id"] and f["version"]==t["version"]:
                 require(artifact(self.root,f["path"])==f["sha256"],"成果摘要不符")
-                require(f["decision"]==self.decision(t),"成果依据的决定已失效")
+                require(not f.get("obsolete") and f["decision"]==self.decision(t),"成果依据的决定已失效")
                 refs.append(f["sha256"])
+        refs.extend(Workspace(self).evidence(t))
         return digest([t["id"], t["version"], self.decision(t), t["submission"], refs])
 
     def message(self, op, t, d):
@@ -355,6 +401,8 @@ class Operation:
             require(m["stage"]+1==d["stage"]<=3, "不可跳过或重复回执")
             m["stage"] += 1
             if m["stage"]==3:
+                if t.get("notices",{}).get(a)==m["id"]:
+                    del t["notices"][a]
                 upto = 0
                 for row in box:
                     if row["to"]==a:
@@ -444,6 +492,10 @@ class Operation:
             return self.message(op,t,d)
         require(state not in END, "任务已终止")
         require(op in ("cancel","block") or not (s["paused"] or t["paused"]), "已暂停")
+        if op in ("claim","review","accept"):
+            require(a not in t.get("notices",{}),"请先逐级确认最新变更通知")
+        if op in Workspace.actions:
+            return Workspace(self).run(op,t,d)
         if op=="propose":
             row = dict(task=self.key,id=len(s["proposals"])+1,by=a,body=string(d["body"]),status="提案")
             s["proposals"].append(row)
@@ -455,12 +507,14 @@ class Operation:
             require(p["status"]=="提案","该提案已经裁决")
             p.update(status="通过" if op=="approve" else "驳回",signature=sig)
             if op=="approve":
+                before={i:self.decision(x) for i,x in self.tasks.items()}
                 key = f"D{len(s['decisions'])+1:03}"
                 version = 1+sum(x["task"]==self.key for x in s["decisions"])
                 row = dict(task=self.key,id=key,version=version,proposal=p["id"],body=p["body"],
                            replaces=t["current"],signer=sig)
                 s["decisions"].append(row)
                 t["current"] = key
+                self.invalidate(before,key)
                 s["knowledge"].append(dict(id=len(s["knowledge"])+1,task=self.key,source=key,
                                            scope=self.key,version=version,body=p["body"]))
             return dict(proposal=p["id"],status=p["status"],decision=t["current"])
@@ -494,6 +548,8 @@ class Operation:
             self.active(t,d)
             if op=="file":
                 sha = artifact(self.root,d["path"])
+                require(not any(f.get("obsolete") and f["task"]==self.key and f["sha256"]==sha
+                                for f in s["files"]), "失效成果不能直接沿用")
                 require(not any(f["task"]==self.key and f["version"]==t["version"]
                             and f["path"]==d["path"] for f in s["files"]), "该版本已登记此路径")
                 row = dict(task=self.key,id=len(s["files"])+1,path=d["path"],sha256=sha,
@@ -537,4 +593,6 @@ class Operation:
             self.audit["frozen"] = t["frozen"]
         else:
             raise Refused("未知操作")
+        if t["state"]!="执行中":
+            Workspace(self).release(t)
         return dict(task=self.key,state=t["state"],epoch=t["epoch"],version=t["version"],frozen=t["frozen"])

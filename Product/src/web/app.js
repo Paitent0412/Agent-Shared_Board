@@ -127,7 +127,10 @@ function costs(){
 }
 
 const canDecide=t=>t?.decider===s.me&&!ended(t)&&!paused(t)&&!['待审查','待验收'].includes(t.state)
-const effective=t=>s.decisions.find(d=>d.id===(t.current||s.tasks[t.parent]?.current))
+function effective(t){
+ while(t&&!t.current&&t.inherit!==false)t=s.tasks[t.parent]
+ return s.decisions.find(d=>d.id===t?.current)
+}
 function proposals(t){
  const items=t?related(s.proposals,t):s.proposals
  return [...items].reverse().map(p=>{
@@ -196,7 +199,8 @@ function actions(t){
  if(!ended(t)){
   if(!paused(t)){
    if(st==='待认领'){
-    if(before.length)note='等待前置任务 '+before.join('、')
+    if(t.notices?.[s.me])note='请在收件箱确认变更通知 #'+t.notices[s.me]
+    else if(before.length)note='等待前置任务 '+before.join('、')
     else if(t.executors.includes(s.me)&&(!t.independent||s.me!==t.reviewer))controls.push('claim')
     if(owner())more.push('override')
    }
@@ -206,7 +210,8 @@ function actions(t){
     more.push('progress','file')
    }
    if(['待审查','待验收'].includes(st)&&canSign){
-    if(questions)note='仍有未解决问题，解决后可签署'
+    if(t.notices?.[s.me])note='请在收件箱确认变更通知 #'+t.notices[s.me]
+    else if(questions)note='仍有未解决问题，解决后可签署'
     else controls.push(st==='待审查'?'review':'accept')
     controls.push('return')
    }
@@ -233,13 +238,25 @@ function evidence(t){
  <small class="${review.ok?'':'red'}">${e(review.text)}</small>
  <details><summary>复核依据与签署记录</summary><p>${e(t.basis)}</p>${t.frozen?`<code>${e(t.frozen)}</code>`:''}
  ${t.signatures.map(x=>`<p>v${x.version} · ${e(x.id)} · ${e(ops[x.action])} · ${stamp(x.at)}<br>${e(x.reason)}</p>`).join('')}</details></section>
+ ${integrationEvidence(t)}
  <section><h2>成果文件 <small>${files.length}</small></h2>${files.map(f=>`<div class="entry"><b>${e(f.path)} · v${f.version}</b>
+ ${f.obsolete?`<p class="amber">◇ 已过期 · ${e(f.obsolete)} 需复查</p>`:''}
  <p class="muted">${e(f.author)} · ${e(f.decision||'无决定')} · ${e(f.source)}</p>
  ${badge(f.integrity)} <code title="${e(f.sha256)}">sha ${e(f.sha256.slice(0,8))}</code>
  ${f.integrity!=='一致'?'<small class="red">需核查并重新登记</small>':''}</div>`).join('')||'<small>暂无登记</small>'}</section>
  <section><h2>额度 ${t.paused?badge('已暂停'):''}</h2>${budget(t)}
  ${owner()&&t.cap==null?`<p class="muted">项目剩余 ${ledger().rest}</p>`:''}
  <div class="actions">${financeButtons(t)}${btn(owner()?'调用记录':'本人待核账','view',4,'link')}</div></section>`
+}
+function integrationEvidence(t){
+ const space=s.workspaces?.[t.id]
+ if(!space)return ''
+ return `<section><h2>集成清单</h2>${Object.entries(space).map(([name,r])=>{
+  const head=r.versions.at(-1),open=r.conflicts.filter(c=>!c.merged&&!c.obsolete).length
+  return `<div class="entry"><b>${e(name)}</b> · ${r.kind==='exclusive'?'独占':'文本'}
+  <p>${head?`v${head.version} · ${e(head.task)} · <code title="${e(head.sha256)}">${e(head.sha256.slice(0,8))}</code>`:'尚未合并'}</p>
+  ${head?.obsolete?'<p class="amber">◇ 已过期</p>':''}${open?`<p class="red">◇ ${open} 项冲突待重验</p>`:''}</div>`
+ }).join('')}</section>`
 }
 function detail(t){
  const idx=phases.indexOf(t.state),step=idx>=0?idx:t.state==='退回'?2:t.state==='已阻塞'?1:-1
