@@ -25,7 +25,7 @@ class Service(ThreadingHTTPServer):
 
     def issue(self, actor, session):
         key = secrets.token_urlsafe(32)
-        self.keys[key]=(actor,session)
+        self.keys[key]=(actor,session,self.board.generation(self.pid,actor))
         return key
 
     @property
@@ -60,7 +60,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send((WEB/file).read_bytes(),mime=mime+"; charset=utf-8")
             auth = self.headers.get("Authorization","")
             require(auth.startswith("Bearer ") and auth[7:] in s.keys,"请使用启动器打开工作台")
-            actor,session = s.keys[auth[7:]]
+            actor,session,generation = s.keys[auth[7:]]
             args = dict(urllib.parse.parse_qsl(route.query))
             require(args.get("project",s.pid)==s.pid,"跨项目请求被拒绝")
             if self.command=="GET" and route.path=="/api/board":
@@ -68,7 +68,7 @@ class Handler(BaseHTTPRequestHandler):
                     if args.get("wait")==str(s.revision):
                         s.changed.wait(timeout=10)
                     rev=s.revision
-                state=s.board.snapshot(s.pid,actor,int(args.get("after",0)),args.get("task"))
+                state=s.board.snapshot(s.pid,actor,int(args.get("after",0)),args.get("task"),generation=generation)
                 return self.send(dict(state,revision=rev))
             require(self.command=="POST" and route.path=="/api/cmd","接口不存在")
             size=int(self.headers.get("Content-Length","0"))
@@ -76,7 +76,7 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(size))
             require(body.get("project",s.pid)==s.pid,"跨项目请求被拒绝")
             result=s.board.apply(s.pid,actor,body["action"],body.get("data",{}),
-                                 body["rid"],session=session)
+                                 body["rid"],session=session,generation=generation)
             if body["action"]!="heartbeat":
                 with s.changed:
                     s.revision+=1

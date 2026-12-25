@@ -62,6 +62,7 @@ const nav=['任务工作台','留言板','收件箱','决定与知识','费用�
 const phases=['待认领','执行中','待审查','待验收','已完成']
 const receipts=['入库','送达','处理','确认']
 const ops={claim:'认领任务',review:'审查通过',accept:'验收完成',return:'退回',reopen:'重新评估',block:'阻塞',cancel:'取消任务',submit:'提交审查',progress:'更新进度',file:'登记文件',propose:'提出方案',override:'改选方式',post:'留言',receipt:'回执',create:'新建任务',resolve:'解决问题',approve:'批准',reject:'驳回',pause:'派发开关',limit:'设置限额'}
+Object.assign(ops,{enqueue:'加入后台队列',handoff:'撤权并交接'})
 const pending=['待审查','待验收','待裁决','待确认','待核账']
 const owner=()=>s.me==='owner'
 const ended=t=>['已取消','已完成'].includes(t.state)
@@ -81,7 +82,7 @@ const badge=x=>{
  const [shape,tone]=({
   '待审查':['◆','amber'],'待验收':['◆','amber'],'待裁决':['◇','amber'],'提案':['◇','amber'],'待确认':['●','blue'],
   '已阻塞':['■','red'],'退回':['↩','red'],'待核账':['■','red'],'拒绝':['×','red'],'已替换':['!','red'],'缺失或越界':['!','red'],
-  '等待处理':['◇','amber'],'执行中':['●','blue'],'在途':['●','blue'],'已发送':['●','blue'],'已暂停':['Ⅱ','amber'],
+  '等待处理':['◇','amber'],'执行中':['●','blue'],'在途':['●','blue'],'已发送':['●','blue'],'已暂停':['Ⅱ','amber'],'已核销':['↩','green'],
   '已完成':['✓','green'],'一致':['✓','green'],'生效':['✓','green'],'已结算':['✓','green'],'通过':['✓','green'],'已解决':['✓','green']
  })[x]||['○','neutral']
  return `<span class="badge ${tone}"><i>${shape}</i>${e(x)}</span>`
@@ -120,9 +121,9 @@ function costs(){
  ${myChecks().map(id=>btn(id+' · 待核账','pick',id)).join('')||'<small>本人暂无待核账任务</small>'}</section>`
  const state=s.paused?'已暂停':myChecks().length?'待核账':s.calls.some(c=>['在途','已发送'].includes(c.status))?'在途':'未暂停'
  return `<section class="page"><div class="row"><h1>费用与派发</h1>${badge(state)}<div class="actions push">${financeButtons()}</div></div>
- <div class="summary">${budget()}<p class="muted">任务与项目同时设限时取剩余较小值。无可用限额、费用未知、在途或待核账时停止新增派发。</p></div>
+ <div class="summary">${budget()}<p class="muted">受管任务按项目、任务和共享组的剩余额度预留。费用未知或待核账时停止新增派发。普通调用仍串行执行。</p></div>
  <h2>调用记录</h2>${[...s.calls].reverse().map(c=>`<div class="call"><div>${btn(c.task,'pick',c.task,'link')} · ${e(c.actor)}</div>
- <span>上界 ${money(c.bound)} / 实际 ${c.status==='拒绝'?'未发送':['在途','已发送'].includes(c.status)?'未结算':c.status==='已结算'?money(c.actual):'未知'}</span>
+ <span>${c.ticket?'估算 '+money(c.estimate)+' / ':''}上界 ${money(c.bound)} / 实际 ${['拒绝','已核销'].includes(c.status)?'未发送':['在途','已发送'].includes(c.status)?'未结算':c.status==='已结算'?money(c.actual):'未知'}</span>
  <div>${badge(c.status==='已发送'?'在途':c.status)} ${e(c.reason||(c.status==='已发送'?'已发送':''))}</div></div>`).join('')||empty('暂无调用记录')}</section>`
 }
 
@@ -198,9 +199,11 @@ function actions(t){
  let note=st==='执行中'&&t.lease<=Date.now()/1000?'执行权已过期，请负责人重新评估':''
  if(!ended(t)){
   if(!paused(t)){
+   if(owner()&&t.needs&&['待认领','等待处理'].includes(st)&&!s.queue?.some(q=>q.task===t.id&&q.status==='排队'))controls.push('enqueue')
    if(st==='待认领'){
     if(t.notices?.[s.me])note='请在收件箱确认变更通知 #'+t.notices[s.me]
     else if(before.length)note='等待前置任务 '+before.join('、')
+    else if(t.needs)note='由受信调度程序分配'
     else if(t.executors.includes(s.me)&&(!t.independent||s.me!==t.reviewer))controls.push('claim')
     if(owner())more.push('override')
    }
@@ -215,11 +218,13 @@ function actions(t){
     else controls.push(st==='待审查'?'review':'accept')
     controls.push('return')
    }
-   if(owner()&&['退回','已阻塞','等待处理','执行中'].includes(st))
+   if(owner()&&t.needs&&st==='执行中')more.push('handoff')
+   else if(owner()&&['退回','已阻塞','等待处理','执行中'].includes(st))
     (st==='执行中'?more:controls).push('reopen')
    more.push('propose')
   }else note=owner()?'派发已暂停':'当前不可推进任务'
   if(active)more.push('block')
+  if(owner()&&paused(t)&&t.needs&&st==='执行中')more.push('handoff')
   if(owner())more.push('cancel')
  }
  if(!controls.length&&more.length&&more[0]==='progress')controls.push(more.shift())
@@ -238,6 +243,7 @@ function evidence(t){
  <small class="${review.ok?'':'red'}">${e(review.text)}</small>
  <details><summary>复核依据与签署记录</summary><p>${e(t.basis)}</p>${t.frozen?`<code>${e(t.frozen)}</code>`:''}
  ${t.signatures.map(x=>`<p>v${x.version} · ${e(x.id)} · ${e(ops[x.action])} · ${stamp(x.at)}<br>${e(x.reason)}</p>`).join('')}</details></section>
+ ${dispatchEvidence(t)}
  ${integrationEvidence(t)}
  <section><h2>成果文件 <small>${files.length}</small></h2>${files.map(f=>`<div class="entry"><b>${e(f.path)} · v${f.version}</b>
  ${f.obsolete?`<p class="amber">◇ 已过期 · ${e(f.obsolete)} 需复查</p>`:''}
@@ -247,6 +253,18 @@ function evidence(t){
  <section><h2>额度 ${t.paused?badge('已暂停'):''}</h2>${budget(t)}
  ${owner()&&t.cap==null?`<p class="muted">项目剩余 ${ledger().rest}</p>`:''}
  <div class="actions">${financeButtons(t)}${btn(owner()?'调用记录':'本人待核账','view',4,'link')}</div></section>`
+}
+function dispatchEvidence(t){
+ if(!t.needs)return ''
+ const q=s.queue?.findLast(x=>x.task===t.id),p=t.checkpoints?.at(-1)
+ const outputs=[...(t.team_results||[]),...(p?.results||[]),...(p?.resolved||[])]
+ return `<section><h2>调度与接力</h2><p>${e(t.mode)} · 代次 ${t.epoch} · ${e(t.holder||'暂无执行者')}</p>
+ ${q?`<p>${e(q.status)} · ${e(q.level)} ${e(q.reason)}</p>
+ ${(q.candidates||[]).map(x=>`<small class="entry">${e(x.actor)} · ${e(x.reason||x.model)} ${e(x.group)}</small>`).join('')}`:''}
+ ${p?`<p>检查点 · ${e(p.progress)}</p><small>下一步 · ${e(p.next)}</small>`:''}
+ ${[...new Map(outputs.map(x=>[x.id,x])).values()].map(x=>`<p class="entry">${e(x.actor)} · ${e(x.jobs?.join('、'))} · ${e(x.outcome||x.status)}
+ <br>${e(x.output||'未取得输出')}${x.submission?`<br>分工稿 · ${e(x.submission)}`:''}
+ ${x.checkpoint?`<br>进度 · ${e(x.checkpoint.progress)}，下一步 · ${e(x.checkpoint.next)}`:''}</p>`).join('')}</section>`
 }
 function integrationEvidence(t){
  const space=s.workspaces?.[t.id]
@@ -278,6 +296,8 @@ function detail(t){
  ${children.map(x=>`<p>子任务 ${btn(x.title,'pick',x.id,'link')} ${badge(x.state)}</p>`).join('')}
  <details class="history"><summary>协作建议 · ${e(plan.mode)}　预计 ${plan.minutes??'未知'} 分钟　/　执行记录</summary>
  <p>M07-1.0 · 当前 ${e(t.mode)} · ${e(t.progress)}</p>
+ ${plan.missing?.length?`<p>待补条件 · ${e(plan.missing.join('、'))}</p>`:''}
+ ${plan.reevaluate_on?.length?`<p>重新评估 · ${e(plan.reevaluate_on.join('、'))}</p>`:''}
  ${plan.candidates.map(x=>`<p>${e(x.mode)}　${x.minutes??'未知'} 分钟 · ${x.cost??'未知'} 点　${e(x.reasons.join('，')||'推荐')}</p>`).join('')}
  ${related(s.events,t).reverse().map(x=>`<div class="entry"><small>#${x.seq} · ${date(x.at)} · ${e(x.actor)}</small> ${e(ops[x.action]||x.action)}　${e(x.detail.reason||x.detail.result.state||x.detail.result.stage)}</div>`).join('')}</details>
  ${actions(t)}
@@ -640,6 +660,8 @@ document.addEventListener('click',async ev=>{
    await send(op,{task:m.task,id:m.id,stage:m.stage+1})
   }else if(['approve','reject'].includes(op))await send(op,{task:s.proposals.find(p=>p.id===+id).task,proposal:+id})
   else if(op==='claim')await send(op,base)
+  else if(op==='enqueue')return dialog(ops[op],'<p>事件将由已配置的 L2 宿主处理，可能产生费用。请先确认本次样本授权与限额。</p>',
+   ()=>send(op,{task:t.id,ticket:crypto.randomUUID()}))
   else {
    let form=['submit','progress','propose'].includes(op)?area('内容'):area('依据或原因','reason')
    if(op==='file')form=inputs('项目内相对路径','path','Workflow/成果.txt')+inputs('文件来源','source')

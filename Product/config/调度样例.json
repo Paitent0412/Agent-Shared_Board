@@ -1,0 +1,97 @@
+{
+  "roles": {
+    "计算员": {
+      "skills": [
+        "整数计算"
+      ],
+      "tools": [],
+      "data": [
+        "演示数值"
+      ]
+    }
+  },
+  "adapters": {
+    "loopback": {
+      "skills": [
+        "整数计算"
+      ],
+      "tools": [],
+      "data": [
+        "演示数值"
+      ],
+      "kind": "本机离线演示",
+      "version": "1",
+      "group": "demo",
+      "level": "L2"
+    }
+  },
+  "groups": {
+    "demo": {
+      "slots": 1,
+      "cap": 1000000,
+      "max_calls": 2
+    }
+  },
+  "models": {
+    "fixture-A": {
+      "skills": [
+        "整数计算"
+      ],
+      "tools": [],
+      "data": [
+        "演示数值"
+      ],
+      "adapter": "loopback",
+      "bound": 0,
+      "estimate": 0
+    },
+    "fixture-B": {
+      "skills": [
+        "整数计算"
+      ],
+      "tools": [],
+      "data": [
+        "演示数值"
+      ],
+      "adapter": "loopback",
+      "bound": 0,
+      "estimate": 0
+    }
+  },
+  "actors": {
+    "A": {
+      "role": "计算员",
+      "model": "fixture-A",
+      "ready": 0,
+      "grant": {
+        "skills": [
+          "整数计算"
+        ],
+        "tools": [],
+        "data": [
+          "演示数值"
+        ],
+        "basis": "仅本机演示",
+        "model": "fixture-A",
+        "adapter": "loopback"
+      }
+    },
+    "B": {
+      "role": "计算员",
+      "model": "fixture-B",
+      "ready": 0,
+      "grant": {
+        "skills": [
+          "整数计算"
+        ],
+        "tools": [],
+        "data": [
+          "演示数值"
+        ],
+        "basis": "仅本机演示",
+        "model": "fixture-B",
+        "adapter": "loopback"
+      }
+    }
+  }
+}

@@ -9,11 +9,13 @@ from contextlib import contextmanager
 from pathlib import Path
 from planner import evaluate
 from integration import Refused, require, Workspace, validate_graph
+import dispatch
 
 OWNER = "owner"
 END = ("已完成", "已取消")
 STAGES = ("入库", "送达", "处理", "确认")
 FINANCE_ACTIONS = frozenset(("limit", "pause", "reserve", "start", "settle"))
+INTERNAL = dispatch.PRIVATE | {"reserve","start","settle"}
 
 
 def restrict_finance(state, actor):
@@ -79,7 +81,11 @@ def check_member(s, who):
     return m
 
 
-def recommendation(s, t):
+def recommendation(s, t, candidates=None):
+    if t.get("needs") and candidates is None:
+        op=Operation(s,None,OWNER,"preview",True)
+        op.key=t["id"]
+        return dispatch.Scheduler(op).preview(t)
     def role(who):
         if not who:
             return None
@@ -87,18 +93,25 @@ def recommendation(s, t):
         if x["until"] is not None and x["until"] <= time.time():
             x["available"] = False
         return x
-    ids = [i for i in t["executors"] if role(i)["available"] and role(i)["authorized"]]
+    ids = [i for i in (t["executors"] if candidates is None else candidates)
+           if role(i)["available"] and role(i)["authorized"]]
     r = role(t["reviewer"])
     if t["independent"] and r:
         ids = [i for i in ids if i != r["id"]]
     jobs = t["jobs"]
+    needs=t.get("needs")
+    allowed=bool(ids) and all(dispatch.permitted(s,t,key) for key in [*ids,t["reviewer"],t["decider"]])
     x = dict(rule="M07-1.0", goal=t["title"], criteria=t["criteria"], jobs=jobs,
-             data="仅本地", authorized=True, slots=t["slots"], shared={"limit":t["shared"]},
+             data=needs["data"] if needs else "仅本地", authorized=allowed, slots=t["slots"], shared={"limit":t["shared"]},
              executors=ids, decision=role(t["decider"]), review=r if t["independent"] else None,
              mandatory=t["independent"], linked=t["linked"], prepare=10, split=5, communication=5,
              sync=5, integration=10, retest=5, review_minutes=5, deadline=t["deadline"],
              budget=t["effort"], unit="虚拟点")
-    return dict(evaluate(x), snapshot=x)
+    plan=dict(evaluate(x),snapshot=x)
+    if needs:
+        plan.update(missing=[],reevaluate_on=["授权、能力或心跳变化","人员空闲或占用","额度、暂停或核账变化",
+                                            "前置任务、决定、检查点或写区变化","入队与实际派发前"])
+    return plan
 
 
 class Board:
@@ -159,14 +172,36 @@ class Board:
         check_member(s, actor)
         return s, row["root"]
 
-    def snapshot(self, project, actor=OWNER, after=0, task=None):
+    def generation(self,project,actor):
+        with self.tx() as c:
+            return self.load(c,project,actor)[0].get("generation",0)
+
+    @staticmethod
+    def refresh(c,s,root):
+        pending=[t for t in s["tasks"].values() if t.get("needs") and t["state"] in ("等待处理","待认领","执行中")]
+        if not pending:
+            return
+        op=Operation(s,root,OWNER,"plan",True)
+        op.peer_calls=[call for row in c.execute("SELECT state FROM projects WHERE pid<>?",(s["id"],))
+                       for call in json.loads(row["state"])["calls"] if call.get("group")]
+        for t in pending:
+            op.key=t["id"]
+            if t["state"]=="执行中":
+                dispatch.Scheduler(op).reassess_active(t)
+            else:
+                op.plan(t)
+
+    def snapshot(self, project, actor=OWNER, after=0, task=None, *, generation=None):
         with self.tx() as c:
             s, root = self.load(c, project, actor)
-            allowed = {i for i,t in s["tasks"].items() if actor in t["members"]}
+            require(actor==OWNER or generation in (None,s.get("generation",0)), "授权已更新，请重新接入")
+            self.refresh(c,s,root)
+            allowed = {i for i,t in s["tasks"].items() if actor in t["members"] and dispatch.permitted(s,t,actor)}
             if task:
                 require(task in allowed, "无权读取该任务")
                 allowed = {task}
             Workspace.visible(s, allowed, actor)
+            dispatch.visible(s,actor,allowed)
             s["tasks"] = {k:v for k,v in s["tasks"].items() if k in allowed}
             for kind in ("knowledge","files","decisions","proposals","messages","calls"):
                 s[kind] = [x for x in s[kind] if x["task"] in allowed]
@@ -186,7 +221,7 @@ class Board:
             s["me"] = actor
             s["events"] = []
             for row in c.execute("SELECT * FROM events WHERE pid=? AND seq>? ORDER BY seq",(project,after)):
-                if actor != OWNER and row["action"] in FINANCE_ACTIONS:
+                if actor != OWNER and row["action"] in FINANCE_ACTIONS | dispatch.CONTROL:
                     continue
                 e = dict(row)
                 e["detail"] = json.loads(e["detail"])
@@ -197,14 +232,18 @@ class Board:
                 s["events"].append(e)
             return s
 
-    def apply(self, project, actor, action, data, rid=None, session="local", *, internal=False):
+    def apply(self, project, actor, action, data, rid=None, session="local", *, internal=False,generation=None):
         # 私有入账的结果也不能通过客户端重放请求编号读取。
-        if action in ("reserve", "start", "settle"):
+        require(isinstance(data,dict),"请求格式无效")
+        if action in INTERNAL:
             require(internal, "不接受客户端直接入账")
         rid = string(rid or uuid.uuid4().hex,128)
         fp = digest([action,data])
         with self.tx(True) as c:
             s, root = self.load(c, project, actor)
+            require(actor==OWNER or generation in (None,s.get("generation",0)), "授权已更新，请重新接入")
+            if actor!=OWNER and data.get("task") in s["tasks"]:
+                require(dispatch.permitted(s,s["tasks"][data["task"]],actor),"任务数据未授权")
             prev = c.execute("SELECT * FROM receipts WHERE pid=? AND actor=? AND rid=?",
                              (project,actor,rid)).fetchone()
             if prev:
@@ -215,11 +254,16 @@ class Board:
                 result = {}
             else:
                 cmd = Operation(s,root,actor,session,internal)
+                if action in ("allocate","dispatch","create","reopen"):
+                    cmd.peer_calls=[call for row in c.execute("SELECT state FROM projects WHERE pid<>?",(project,))
+                                    for call in json.loads(row["state"])["calls"] if call.get("group")]
                 result = cmd.run(action,data)
                 detail = dict(cmd.audit, session=session, result=result)
                 c.execute("INSERT INTO events(pid,task,actor,at,action,detail) VALUES(?,?,?,?,?,?)",
                           (project,cmd.key,actor,time.time(),action,packed(detail)))
                 c.execute("INSERT INTO receipts VALUES(?,?,?,?,?)",(project,actor,rid,fp,packed(result)))
+            if action in ("configure","limit","pause","heartbeat","enqueue","reconcile","release","finish","handoff","relay"):
+                self.refresh(c,s,root)
             c.execute("UPDATE projects SET state=? WHERE pid=?", (packed(s),project))
             return result
 
@@ -231,8 +275,14 @@ class Board:
         # 在实际派发的事务内重查上限，覆盖预检后用户调低预算的情况。
         dispatch = self.apply(project,actor,"start",dict(task=task,id=call_id),session=session,internal=True)
         require(dispatch["status"]=="已发送",dispatch.get("reason","停派"))
-        output, actual, usage = provider()
-        receipt = self.apply(project,actor,"settle",dict(task=task,id=call_id,actual=actual,usage=usage),
+        try:
+            output, actual, usage = provider()
+        except Exception:
+            self.apply(project,actor,"settle",dict(task=task,id=call_id,actual=None,usage={}),
+                       session=session,internal=True)
+            raise
+        receipt = self.apply(project,actor,"settle",dict(task=task,id=call_id,actual=actual,usage=usage,
+                             output=output if isinstance(output,str) else None),
                              session=session,internal=True)
         require(receipt["status"]=="已结算","费用待核账，结果暂不释放")
         return output
@@ -243,6 +293,34 @@ class Operation:
         self.session, self.internal = session, internal
         self.audit, self.key = {}, None
         self.tasks = state["tasks"]
+        self.peer_calls=[]
+
+    def recommend(self,t,actors):
+        return recommendation(self.s,t,actors)
+
+    def release_workspace(self,t):
+        Workspace(self).release(t)
+
+    def checkpoint_files(self,t):
+        # 合并整条有效接力链，也覆盖旧版检查点仅记录本代文件的情况。
+        refs={f["id"]:f for point in t.get("checkpoints",[]) for f in point["files"]}
+        decision=self.decision(t)
+        for f in self.s["files"]:
+            # 新决定批准到下一次分配之间，旧成果仍与任务同版本，但只能用于审计。
+            if (f["task"]==t["id"] and f["version"]==t["version"]
+                    and not f.get("obsolete") and f["decision"]==decision):
+                refs[f["id"]]=dict(id=f["id"],path=f["path"],sha256=f["sha256"])
+        return list(refs.values())
+
+    def validate_checkpoint(self,t):
+        decision=self.decision(t)
+        for point in t.get("checkpoints",[]):
+            require(point["decision"]==decision,"检查点决定已过期")
+        for ref in self.checkpoint_files(t):
+            f=next((v for v in self.s["files"] if v["task"]==t["id"] and v["id"]==ref["id"]),None)
+            require(f and not f.get("obsolete") and f["decision"]==decision
+                    and f["path"]==ref["path"] and f["sha256"]==ref["sha256"]
+                    and artifact(self.root,f["path"])==ref["sha256"],"检查点文件摘要不符")
 
     def owner(self):
         require(self.a==OWNER, "仅项目负责人可执行")
@@ -256,6 +334,7 @@ class Operation:
     def active(self, t, d):
         require(t["state"]=="执行中" and t["holder"]==self.a and type(d.get("epoch")) is int
                 and t["epoch"]==d["epoch"]
+                and t.get("session",self.session)==self.session
                 and t["lease"]>time.time(), "无有效执行权或代次已过期")
 
     def create(self, d):
@@ -295,6 +374,9 @@ class Operation:
         inherit = d.get("inherit", True)
         require(type(inherit) is bool, "继承决定须为布尔值")
         t.update(inherit=inherit, notices={}, history=[])
+        if "needs" in d:
+            t["needs"]=dispatch.needs(d["needs"])
+            require(all(isinstance(j["write"],str) for j in jobs),"资源名必须是字符串")
         self.tasks[key] = t
         validate_graph(self.tasks)
         Workspace(self).configure(t,d)
@@ -303,9 +385,16 @@ class Operation:
         return dict(task=key, state=t["state"])
 
     def plan(self,t):
-        t["plan"] = recommendation(self.s,t)
+        if t.get("needs"):
+            saved=self.key
+            self.key=t["id"]
+            t["plan"]=dispatch.Scheduler(self).preview(t)
+            self.key=saved
+        else:
+            t["plan"] = recommendation(self.s,t)
         t["mode"] = t["plan"]["mode"]
-        t["state"] = "等待处理" if t["mode"]=="等待" else "待认领"
+        queued=any(q["task"]==t["id"] and q["status"]=="排队" for q in self.s.get("queue",[]))
+        t["state"] = "等待处理" if t["mode"]=="等待" or t.get("handoff") or queued else "待认领"
 
     def decision(self,t):
         while not t["current"] and t["parent"] and t.get("inherit", True):
@@ -332,13 +421,20 @@ class Operation:
             prior = before[i]
             # 首次决定可直接用于尚无成果的活动任务。
             files = [f for f in self.s["files"] if f["task"]==i and f["decision"]==prior]
-            if prior is None and not files and not t.get("writes") and not t["frozen"] and i==self.key:
+            if prior is None and not files and not t.get("writes") and not t["frozen"] and i==self.key and not t.get("needs"):
                 continue
             if prior is None and not t["version"]:
+                if t.get("needs"):
+                    dispatch.revoke(self.s,t)
                 continue
             for f in files:
                 f.setdefault("obsolete",key)
             Workspace(self).obsolete(t,key)
+            if t.get("needs"):
+                dispatch.revoke(self.s,t)
+                t.setdefault("old_checkpoints",[]).extend(t.pop("checkpoints",[]))
+                t.pop("handoff",None)
+                t.pop("team_digest",None)
             if t["version"]:
                 t.setdefault("history",[]).append(dict(version=t["version"],decision=prior,
                     frozen=t["frozen"],submission=t.pop("submission",None),obsolete=key))
@@ -364,8 +460,17 @@ class Operation:
         for child in children:
             require(self.freeze(child)==child["frozen"],"子任务版本已变化")
             refs.append(child["frozen"])
+        inherited=set()
+        if t.get("needs"):
+            self.validate_checkpoint(t)
+            inherited={ref["id"] for ref in self.checkpoint_files(t)}
+            if "team_digest" in t:
+                # 已冻结旧版本沿用原摘要格式，新提交绑定逐笔分工及有效交接链。
+                current=digest(dispatch.review_material(self.s,t))
+                require(t["team_digest"]==current,"分工成果已变化")
+                refs.append(current)
         for f in self.s["files"]:
-            if f["task"]==t["id"] and f["version"]==t["version"]:
+            if f["task"]==t["id"] and (f["id"] in inherited if t.get("needs") else f["version"]==t["version"]):
                 require(artifact(self.root,f["path"])==f["sha256"],"成果摘要不符")
                 require(not f.get("obsolete") and f["decision"]==self.decision(t),"成果依据的决定已失效")
                 refs.append(f["sha256"])
@@ -417,14 +522,17 @@ class Operation:
         require(row,"目标不在此任务")
         return row
 
-    def check_limit(self,t,bound):
+    def check_limit(self,t,bound,skip=None):
         require(not self.s["paused"] and not t["paused"] and t["state"] not in END,"任务已暂停或结束")
-        used = [x for x in self.s["calls"] if x["status"]=="已结算"]
+        require(not any(x["status"]=="待核账" for x in self.s["calls"]),"存在待核账调用")
+        used = [x for x in self.s["calls"] if x is not skip and x["status"] in ("已结算","在途","已发送")]
+        def charge(x):
+            return x["actual"] if x["status"]=="已结算" else x["bound"]
         floors = []
         if self.s["cap"] is not None:
-            floors.append(self.s["cap"]-sum(x["actual"] for x in used))
+            floors.append(self.s["cap"]-sum(charge(x) for x in used))
         if t["cap"] is not None:
-            floors.append(t["cap"]-sum(x["actual"] for x in used if x["task"]==self.key))
+            floors.append(t["cap"]-sum(charge(x) for x in used if x["task"]==self.key))
         require(floors, "未配置限额")
         require(min(floors)>0 and bound<=min(floors),"余额不足或达到限额")
 
@@ -443,11 +551,12 @@ class Operation:
             target[name] = value
             return {name:value}
         require(self.internal,"不接受客户端直接入账")
+        require(not t.get("needs"),"受管任务必须通过调度器预留")
         calls = s["calls"]
         if op=="reserve":
             require(not any(x["id"]==d["id"] for x in calls),"调用编号已用，禁止重发")
             row = dict(id=d["id"],task=self.key,bound=d.get("bound"),retry_of=d.get("retry_of"),
-                       actor=self.a,actual=None,status="在途")
+                       actor=self.a,actual=None,status="在途",epoch=t["epoch"])
             try:
                 if d.get("retry_of"):
                     prev = self.find(calls,d["retry_of"])
@@ -464,20 +573,32 @@ class Operation:
         if op=="start":
             require(row["status"]=="在途","调用已开始或停派")
             try:
-                self.check_limit(t,row["bound"])
+                self.check_limit(t,row["bound"],skip=row)
                 row["status"]="已发送"
             except Refused as exc:
                 row.update(status="拒绝",reason=str(exc))
         else:
+            if row["status"]=="已结算":
+                require(type(d.get("actual")) is int and row["actual"]==d["actual"],"重复结算内容不同")
+                return row.copy()
             require(row["status"]=="已发送","调用状态不符")
             cost = d["actual"]
-            if type(cost) is not int or not 0<=cost<=row["bound"]:
+            output=d.get("output")
+            if isinstance(output,str) and 0<len(output.strip())<=4000:
+                row["pending_output"]=output.strip()
+            needs_result=t["state"]=="执行中" and row.get("epoch")==t["epoch"]
+            if type(cost) is not int or not 0<=cost<=row["bound"] or (needs_result and not row.get("pending_output")):
                 row["status"]="待核账"
             else:
                 row.update(status="已结算",actual=cost,usage=d["usage"])
+                if row.get("pending_output"):
+                    row["output"]=row.pop("pending_output")
         return row.copy()
     def run(self,op,d):
         s,a = self.s,self.a
+        if op=="configure":
+            self.owner()
+            return dispatch.catalog(s,d)
         if op=="create":
             return self.create(d)
         self.key = d.get("task")
@@ -485,6 +606,32 @@ class Operation:
         if op in ("limit","pause") and self.key is None:
             return self.finance(op,None,d)
         require(t and a in t["members"],"任务不存在或无权访问")
+        if (t.get("needs") and a!=t["holder"] and a!=OWNER and op in ("submit","checkpoint","file")):
+            # 队友只写本人分工。最终冻结、交接和全局检查点仍由当代唯一持有人负责。
+            require(t["state"]=="执行中" and not (s["paused"] or t["paused"]) and t["lease"]>time.time()
+                    and type(d.get("epoch")) is int and t["epoch"]==d["epoch"],"分工执行权已失效")
+            rows=[c for c in s["calls"] if c["task"]==self.key and c.get("epoch")==t["epoch"]
+                  and c["actor"]==a and c["session"]==self.session and c.get("output")
+                  and c["status"]=="已结算" and c["decision"]==self.decision(t)
+                  and d.get("call",c["id"])==c["id"]]
+            require(len(rows)==1,"缺少有效分工回执")
+            row=rows[0]
+            changes=row.setdefault("contribution",{})
+            if op=="submit":
+                require("submission" not in changes,"分工已交付")
+                changes["submission"]=string(d["body"])
+            elif op=="checkpoint":
+                changes["checkpoint"]=dict(progress=string(d["progress"]),next=string(d["next"]),
+                                           failed=dispatch.tags(d.get("failed",[])))
+            else:
+                require(d["path"] in [j["write"] for j in t["jobs"] if j["job"] in row["jobs"]],
+                        "仅可登记本人分工的写入路径")
+                return self.register_file(t,d)
+            return dict(task=self.key,call=row["id"],jobs=row["jobs"],state=t["state"])
+        if op in dispatch.CONTROL:
+            if op not in ("reconcile","release","finish","expire","handoff","ack_result","defer_result"):
+                require(not (s["paused"] or t["paused"] or t["state"] in END),"已暂停或结束")
+            return dispatch.Scheduler(self).run(t,op,d)
         state = t["state"]
         if op in FINANCE_ACTIONS:
             return self.finance(op,t,d)
@@ -524,9 +671,10 @@ class Operation:
                 all(r in ("历时较长","同耗时优先低成本和少人") for r in c["reasons"])
                 for c in t["plan"]["candidates"]), "不可选择不合规方案")
             self.audit.update(previous=t["mode"],reason=string(d["reason"]))
-            t["mode"] = d["mode"]
+            t["mode"] = t["manual_mode"] = d["mode"]
             return dict(mode=t["mode"])
         if op=="claim":
+            require(not t.get("needs"),"受管任务须由调度器分配")
             require(state=="待认领" and a in t["executors"],"不可认领")
             require(not t["independent"] or a!=t["reviewer"],"不得复核自己的成果")
             require(all(self.tasks[k]["state"]=="已完成" for k in t["depends"]),"前置未完成")
@@ -540,6 +688,7 @@ class Operation:
             t.update(state="已取消",epoch=t["epoch"]+1,holder=None,lease=0,reason=string(d["reason"]))
         elif op=="reopen":
             self.owner()
+            require(not t.get("needs") or state!="执行中","请通过接力撤销执行权")
             require(state in ("退回","已阻塞","等待处理","执行中"),"当前状态不可重排")
             self.audit["reason"]=string(d["reason"])
             t.update(epoch=t["epoch"]+1,holder=None,lease=0,frozen=None,state="待评估")
@@ -547,21 +696,22 @@ class Operation:
         elif op in ("block","submit","file","progress"):
             self.active(t,d)
             if op=="file":
-                sha = artifact(self.root,d["path"])
-                require(not any(f.get("obsolete") and f["task"]==self.key and f["sha256"]==sha
-                                for f in s["files"]), "失效成果不能直接沿用")
-                require(not any(f["task"]==self.key and f["version"]==t["version"]
-                            and f["path"]==d["path"] for f in s["files"]), "该版本已登记此路径")
-                row = dict(task=self.key,id=len(s["files"])+1,path=d["path"],sha256=sha,
-                           author=a,version=t["version"],decision=self.decision(t),
-                           scope=self.key,source=string(d.get("source","执行者提交")))
-                s["files"].append(row)
-                return row
+                return self.register_file(t,d)
             if op=="progress":
                 t["progress"]=string(d["body"])
             elif op=="block":
                 t.update(state="已阻塞",reason=string(d["reason"]),holder=None,epoch=t["epoch"]+1,lease=0)
             else:
+                require(not any(c["task"]==self.key and c["status"] in dispatch.OPEN for c in s["calls"]),
+                        "未决调用不能提交")
+                batch=[c for c in s["calls"] if c["task"]==self.key and c.get("epoch")==t["epoch"]]
+                if t.get("needs"):
+                    require(batch,"缺少分工回执")
+                    t["team_digest"]=digest(dispatch.review_material(s,t))
+                else:
+                    # 被预检拒绝的旧调用从未发送。纯手工任务仍可提交。
+                    batch=[c for c in batch if c["status"]!="拒绝"]
+                require(all(dispatch.successful(c) for c in batch),"分工结果不完整，禁止提交")
                 t["submission"]=string(d["body"])
                 t["frozen"]=self.freeze(t)
                 t.update(state="待审查",lease=0,holder=None,progress="已冻结")
@@ -594,5 +744,23 @@ class Operation:
         else:
             raise Refused("未知操作")
         if t["state"]!="执行中":
+            if t.get("needs"):
+                dispatch.revoke(s,t)
             Workspace(self).release(t)
         return dict(task=self.key,state=t["state"],epoch=t["epoch"],version=t["version"],frozen=t["frozen"])
+
+    def register_file(self,t,d):
+        if t.get("needs"):
+            assigned={j["job"] for j in t["jobs"] if j["write"]==d["path"]}
+            require(not any(c["task"]==t["id"] and c.get("epoch")==t["epoch"] and c["actor"]!=self.a
+                            and assigned.intersection(c.get("jobs",[])) for c in self.s["calls"]),
+                    "写入路径已分配给其他成员")
+        sha=artifact(self.root,d["path"])
+        require(not any(f.get("obsolete") and f["task"]==self.key and f["sha256"]==sha
+                        for f in self.s["files"]), "失效成果不能直接沿用")
+        require(not any(f["path"]==d["path"] for f in self.checkpoint_files(t)), "已登记此路径")
+        row=dict(task=self.key,id=len(self.s["files"])+1,path=d["path"],sha256=sha,
+                 author=self.a,version=t["version"],decision=self.decision(t),
+                 scope=self.key,source=string(d.get("source","执行者提交")))
+        self.s["files"].append(row)
+        return row
