@@ -1,9 +1,0 @@
-test_allowlist (__main__.Redaction.test_allowlist) ... ok
-test_reject_duplicate (__main__.Redaction.test_reject_duplicate) ... ok
-test_reject_failure (__main__.Redaction.test_reject_failure) ... ok
-test_reject_unknown_amount (__main__.Redaction.test_reject_unknown_amount) ... ok
-
-----------------------------------------------------------------------
-Ran 4 tests in 0.000s
-
-OK

@@ -12,6 +12,26 @@ from planner import evaluate
 OWNER = "owner"
 END = ("已完成", "已取消")
 STAGES = ("入库", "送达", "处理", "确认")
+FINANCE_ACTIONS = frozenset(("limit", "pause", "reserve", "start", "settle"))
+
+
+def restrict_finance(state, actor):
+    """仅处理已按任务过滤的读取副本。成员只获得本人需要跟进的任务号。"""
+    state["reconciliation_tasks"] = [
+        c["task"] for c in state["calls"] if c["actor"] == actor and c["status"] == "待核账"
+    ]
+    state["calls"] = []
+    state.pop("cap")
+    paused = state.pop("paused")
+    for task in state["tasks"].values():
+        task_paused = task.pop("paused")
+        task["work_enabled"] = not (paused or task_paused)
+        for key in ("cap", "effort", "shared", "slots"):
+            task.pop(key, None)
+        plan = task["plan"]
+        plan.pop("snapshot", None)
+        for candidate in plan["candidates"]:
+            candidate.pop("cost", None)
 
 
 class Refused(ValueError):
@@ -158,6 +178,8 @@ class Board:
             for kind in ("knowledge","files","decisions","proposals","messages","calls"):
                 s[kind] = [x for x in s[kind] if x["task"] in allowed]
             s["messages"] = [m for m in s["messages"] if actor in (OWNER,m["sender"],m["to"])]
+            if actor != OWNER:
+                restrict_finance(s, actor)
             for f in s["files"]:
                 try:
                     f["integrity"] = "一致" if artifact(root,f["path"]) == f["sha256"] else "已替换"
@@ -168,6 +190,8 @@ class Board:
             s["me"] = actor
             s["events"] = []
             for row in c.execute("SELECT * FROM events WHERE pid=? AND seq>? ORDER BY seq",(project,after)):
+                if actor != OWNER and row["action"] in FINANCE_ACTIONS:
+                    continue
                 e = dict(row)
                 e["detail"] = json.loads(e["detail"])
                 if e["task"] and e["task"] not in allowed:
@@ -178,6 +202,9 @@ class Board:
             return s
 
     def apply(self, project, actor, action, data, rid=None, session="local", *, internal=False):
+        # 私有入账的结果也不能通过客户端重放请求编号读取。
+        if action in ("reserve", "start", "settle"):
+            require(internal, "不接受客户端直接入账")
         rid = string(rid or uuid.uuid4().hex,128)
         fp = digest([action,data])
         with self.tx(True) as c:
@@ -411,7 +438,7 @@ class Operation:
             return self.finance(op,None,d)
         require(t and a in t["members"],"任务不存在或无权访问")
         state = t["state"]
-        if op in ("reserve","start","settle","limit","pause"):
+        if op in FINANCE_ACTIONS:
             return self.finance(op,t,d)
         if op in ("post","receipt","resolve"):
             return self.message(op,t,d)

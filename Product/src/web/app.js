@@ -2,13 +2,13 @@ const $=s=>document.querySelector(s)
 const token=location.hash.slice(1)||sessionStorage.getItem('agentboard')
 if(token)sessionStorage.setItem('agentboard',token)
 history.replaceState(null,'','/')
-let s,selected,tab=0,view=0,filter='',timer
+let s,selected,view=0,filter='',timer
 const e=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
 const paths=['M3 4h7v7H3z M14 4h7v4h-7z M3 15h7v5H3z M14 12h7v8h-7z','M3 4h18v16H3z M3 6l9 7 9-7','M5 3h14v18H5z M8 8h8 M8 12h5 M9 16l2 2 5-5','M3 20h18 M5 16V9 M12 16V4 M19 16v-5','M3 7l9-4 9 4v12H3z M8 11h8 M8 15h5']
 const icon=i=>`<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[i]}"/></svg>`
 const btn=(label,action,id='',cls='')=>`<button type="button" class="${cls}" data-op="${action}" data-id="${e(id)}">${e(label)}</button>`
-const tag=x=>`<span class="tag ${['执行中','已完成','一致','确认','通过'].includes(x)?'green':['已阻塞','退回','等待处理','拒绝','已替换','缺失或越界'].includes(x)?'amber':''}">${e(x)}</span>`
-const money=x=>x==null?'未设':('¥'+(x/1e6).toLocaleString('zh-CN',{maximumFractionDigits:6}))
+const money=x=>Number.isSafeInteger(x)?'¥'+(x/1e6).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:6}):'未知'
+const limitText=x=>x===null?'未设':money(x)
 const date=n=>new Date(n*1000).toLocaleString('zh-CN',{hour12:false})
 const notice=x=>{clearTimeout(timer);$('#toast').textContent=x;$('#toast').hidden=false;timer=setTimeout(()=>$('#toast').hidden=true,4000)}
 const current=()=>s.tasks[selected]
@@ -19,129 +19,599 @@ async function api(path,body){
  return r
 }
 const send=(action,data={})=>api('cmd',{action,data,rid:crypto.randomUUID()})
-async function refresh(){
- const data=await api('board')
- if(s&&data.revision<s.revision)return
- s=data
- if(!current())selected=Object.keys(s.tasks).at(-1)
- render()
+async function refresh(force=false){
+ applySnapshot(await api('board'),force)
 }
+
 const empty=(title,sub='',extra='')=>`<div class="empty">${icon(4)}<h2>${title}</h2><p>${sub}</p>${extra}</div>`
 const inputs=(label,k,placeholder='',value='',type='text')=>`<label>${label}<input required name="${k}" type="${type}" placeholder="${e(placeholder)}" value="${e(value)}"></label>`
 const area=(label,key='body')=>`<label>${label}<textarea name="${key}" required maxlength="4000"></textarea></label>`
 const select=(label,key,items)=>`<label>${label}<select name="${key}">${items.map(([k,v])=>`<option value="${e(k)}">${e(v)}</option>`).join('')}</select></label>`
-const options=ids=>ids.map(id=>[id,id==='owner'?'我 · 项目负责人':id])
+const options=ids=>[...ids].sort((a,b)=>Number(b===s.me)-Number(a===s.me)).map(id=>[id,id==='owner'?'我 · 项目负责人':id])
 function dialog(title,html,save){
  $('#form').innerHTML=`<h2>${e(title)}</h2>${html}<p class="bad" id="problem"></p><div class="actions">${btn('取消','close')}<button class="primary">确认</button></div>`
  $('#form').onsubmit=async ev=>{
    ev.preventDefault()
    const b=ev.submitter;b.disabled=true
-   try{await save(Object.fromEntries(new FormData(ev.target)));$('#modal').close();await refresh()}
+   const previous=selected
+   try{await save(Object.fromEntries(new FormData(ev.target)));$('#modal').close();await refresh(previous!==selected)}
    catch(ex){$('#problem').textContent=ex.message}
    finally{b.disabled=false}
  }
  $('#modal').showModal()
 }
 function compose(t,reply){
- dialog(reply?'回复留言':'发送定向留言',select('收件人','to',options(reply?[reply.sender]:t.members))+area('内容')+'<label class="check"><input type="checkbox" name="question">交给收件人处理并标记解决</label>',
+ dialog(reply?'回复留言':'发送定向留言',select('收件人','to',options(reply?[reply.sender===s.me?reply.to:reply.sender]:t.members))+area('内容')+'<label class="check"><input type="checkbox" name="question">交给收件人处理并标记解决</label>',
    x=>send('post',{...x,task:t.id,reply:reply?.id}))
 }
 function create(){
- const tasks=[['','无'],...Object.values(s.tasks).map(t=>[t.id,t.id+' '+t.title])]
+ const choices=items=>[['','无'],...items.map(t=>[t.id,t.id+' '+t.title])]
  dialog('新建任务',inputs('任务名称','title','例如 核对接口单位')+area('验收条件','criteria')+
- select('父任务','parent',tasks)+select('前置任务','dep',tasks)+
+ select('父任务','parent',choices(tasks().filter(t=>!ended(t)&&!['待审查','待验收'].includes(t.state))))+select('前置任务','dep',choices(tasks()))+
  inputs('预计工时（分钟）','minutes','','20','number')+
  `<details><summary>执行与复核</summary>${select('执行者','executor',options(Object.keys(s.members)))}${select('决定者','decider',options(Object.keys(s.members)))}${select('复核者','reviewer',options(Object.keys(s.members)))}<label class="check"><input type="checkbox" name="independent">必须由不同身份复核</label><small>单人模式允许自检。强制复核缺人时，任务会进入等待。</small></details>`,
  async x=>{
    const out=await send('create',{...x,executors:[x.executor],independent:!!x.independent,depends:x.dep?[x.dep]:[],
      jobs:[{job:'J1',minutes:Number(x.minutes),write:'默认工作区',after:[]}]})
-   selected=out.task;tab=view=0;filter=''
+   selected=out.task;view=0;drawer=false;filter=''
  })
 }
-function messages(items){
- return [...items].sort((a,b)=>a.thread-b.thread||a.id-b.id).map(m=>`<div class="entry">
- <div class="spread"><b>${e(m.task)} · 线程 ${m.thread} / #${m.id}${m.reply?' ↳ '+m.reply:''}</b>${tag(['入库','送达','处理','确认'][m.stage])}</div>
- <small>${e(m.sender)} → ${e(m.to)} · ${date(m.at)}</small><p>${e(m.body)}</p>
- ${m.assignee?tag(m.resolved?'已解决':'待解决 · '+m.assignee):''}
- <div class="actions">${btn('回复','reply',m.id)}
- ${m.to===s.me&&m.stage<3?btn(['确认送达','标为已处理','确认已读'][m.stage],'receipt',m.id,'primary'):''}
- ${m.assignee===s.me&&!m.resolved&&m.stage>=2?btn('解决问题','resolve',m.id):''}</div></div>`).join('')||empty('还没有留言','发送一条定向消息，开始这个任务的讨论。')
+
+
+const nav=['任务工作台','留言板','收件箱','决定与知识','费用与派发']
+const phases=['待认领','执行中','待审查','待验收','已完成']
+const receipts=['入库','送达','处理','确认']
+const ops={claim:'认领任务',review:'审查通过',accept:'验收完成',return:'退回',reopen:'重新评估',block:'阻塞',cancel:'取消任务',submit:'提交审查',progress:'更新进度',file:'登记文件',propose:'提出方案',override:'改选方式',post:'留言',receipt:'回执',create:'新建任务',resolve:'解决问题',approve:'批准',reject:'驳回',pause:'派发开关',limit:'设置限额'}
+const pending=['待审查','待验收','待裁决','待确认','待核账']
+const owner=()=>s.me==='owner'
+const ended=t=>['已取消','已完成'].includes(t.state)
+const paused=t=>owner()?s.paused||t.paused:!t.work_enabled
+const unresolved=m=>m.assignee&&!m.resolved
+const validStage=m=>Number.isInteger(m.stage)&&m.stage>=0&&m.stage<receipts.length
+const stageText=m=>validStage(m)?receipts[m.stage]:'未知'
+const unread=m=>m.to===s.me&&validStage(m)&&m.stage<3
+const tasks=()=>Object.values(s.tasks)
+const related=(a,t)=>a.filter(x=>x.task===t.id)
+const pad=x=>String(x).padStart(2,'0')
+function stamp(at,day=true){
+ const d=new Date(at*1000)
+ return (day?`${pad(d.getMonth()+1)}-${pad(d.getDate())} `:'')+`${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
-function decisions(t){
- const ps=s.proposals.filter(p=>!t||p.task===t.id)
- return (t?btn('＋ 提出方案','propose','','primary'):'')+ps.slice().reverse().map(p=>{
-  const a=s.tasks[p.task],d=s.decisions.find(x=>x.proposal===p.id)
-  return `<div class="entry"><div class="spread"><b>${p.task} · ${d?d.id+' / v'+d.version:'提案 #'+p.id}</b>${tag(d?(a.current===d.id?'当前生效':'已替代'):p.status)}</div>
+const badge=x=>{
+ const [shape,tone]=({
+  '待审查':['◆','amber'],'待验收':['◆','amber'],'待裁决':['◇','amber'],'提案':['◇','amber'],'待确认':['●','blue'],
+  '已阻塞':['■','red'],'退回':['↩','red'],'待核账':['■','red'],'拒绝':['×','red'],'已替换':['!','red'],'缺失或越界':['!','red'],
+  '等待处理':['◇','amber'],'执行中':['●','blue'],'在途':['●','blue'],'已发送':['●','blue'],'已暂停':['Ⅱ','amber'],
+  '已完成':['✓','green'],'一致':['✓','green'],'生效':['✓','green'],'已结算':['✓','green'],'通过':['✓','green'],'已解决':['✓','green']
+ })[x]||['○','neutral']
+ return `<span class="badge ${tone}"><i>${shape}</i>${e(x)}</span>`
+}
+function dropdown(id,label,items,value){
+ return `<select id="${id}" aria-label="${label}">${items.map(([k,v])=>`<option value="${e(k)}" ${String(k)===String(value)?'selected':''}>${e(v)}</option>`).join('')}</select>`
+}
+let drawer=false,menu=false,online=true,inboxId,focused,order='priority',chart
+const filters={actor:'',task:'',thread:'',open:false,window:'45'}
+
+// 金额始终用服务返回的整数微元计算。待核账没有可采信的实际金额。
+function ledger(t){
+ const calls=t?related(s.calls,t):s.calls, cap=(t||s).cap
+ const sum=(status,field)=>calls.reduce((n,c)=>status.includes(c.status)?n+(c[field]??NaN):n,0)
+ const paid=sum(['已结算'],'actual'),flight=sum(['在途','已发送'],'bound')
+ const uncertain=calls.filter(c=>c.status==='待核账').length
+ const rest=cap==null||s.calls.some(c=>c.status==='待核账')?'未知':money(cap-paid-flight)
+ return {cap,paid,flight,uncertain,rest}
+}
+const myChecks=()=>owner()?s.calls.filter(c=>c.status==='待核账').map(c=>c.task):s.reconciliation_tasks
+const limited='额度未知（未授权）'
+function budget(t){
+ if(!owner())return `<small>${limited}${t&&myChecks().includes(t.id)?' · ■ 本人待核账':''}</small>`
+ const {paid,flight,uncertain,rest,cap}=ledger(t)
+ const width=n=>cap?Math.min(100,100*n/cap):0
+ const meter=rest!=='未知'&&cap>0?`<div class="meter"><i style="width:${width(paid)}%"></i><i style="width:${width(flight)}%"></i></div>`:''
+ return `<div class="amount">余 ${rest} <small>${t?'任务':'项目'}限额 ${limitText(cap)}</small></div>
+ ${meter}
+ <small>已结算 ${money(paid)} · 在途上界 ${money(flight)} · 待核账 ${uncertain?uncertain+' 笔，金额未知':'0 笔'}</small>`
+}
+function financeButtons(t){
+ return owner()?btn('设置限额','limit',t?.id)+btn((t||s).paused?'恢复派发':'暂停派发','pause',t?.id):''
+}
+function costs(){
+ if(!owner())return `<section class="page"><h1>费用与派发</h1><p>${limited}。仅显示本人待核账任务，金额及调用明细仅负责人可见。</p>
+ ${myChecks().map(id=>btn(id+' · 待核账','pick',id)).join('')||'<small>本人暂无待核账任务</small>'}</section>`
+ const state=s.paused?'已暂停':myChecks().length?'待核账':s.calls.some(c=>['在途','已发送'].includes(c.status))?'在途':'未暂停'
+ return `<section class="page"><div class="row"><h1>费用与派发</h1>${badge(state)}<div class="actions push">${financeButtons()}</div></div>
+ <div class="summary">${budget()}<p class="muted">任务与项目同时设限时取剩余较小值。无可用限额、费用未知、在途或待核账时停止新增派发。</p></div>
+ <h2>调用记录</h2>${[...s.calls].reverse().map(c=>`<div class="call"><div>${btn(c.task,'pick',c.task,'link')} · ${e(c.actor)}</div>
+ <span>上界 ${money(c.bound)} / 实际 ${c.status==='拒绝'?'未发送':['在途','已发送'].includes(c.status)?'未结算':c.status==='已结算'?money(c.actual):'未知'}</span>
+ <div>${badge(c.status==='已发送'?'在途':c.status)} ${e(c.reason||(c.status==='已发送'?'已发送':''))}</div></div>`).join('')||empty('暂无调用记录')}</section>`
+}
+
+const canDecide=t=>t?.decider===s.me&&!ended(t)&&!paused(t)&&!['待审查','待验收'].includes(t.state)
+const effective=t=>s.decisions.find(d=>d.id===(t.current||s.tasks[t.parent]?.current))
+function proposals(t){
+ const items=t?related(s.proposals,t):s.proposals
+ return [...items].reverse().map(p=>{
+  const task=s.tasks[p.task],d=s.decisions.find(x=>x.proposal===p.id)
+  return `<div class="entry"><div class="row"><b>${e(p.task)} · ${d?`${e(d.id)} / v${d.version}`:'提案 #'+p.id}</b>
+  ${badge(d?(task.current===d.id?'生效':'已替代'):p.status)}</div>
   <p>${e(p.body)}</p><small>提出 ${e(p.by)} ${p.signature?' · 裁决 '+e(p.signature.id)+' · '+date(p.signature.at):''}</small>
-  ${d?`<p class="muted">知识 #${s.knowledge.find(k=>k.source===d.id)?.id} · 适用 ${d.task} · 成果 ${s.files.filter(f=>f.decision===d.id).map(f=>e(f.path)).join('、')||'尚未登记'}</p>`:''}
-  <div class="actions">${p.status==='提案'&&a.decider===s.me?btn('批准','approve',p.id,'primary')+btn('驳回','reject',p.id):''}${!t?btn('查看任务','pick',p.task):''}</div></div>`
- }).join('')+(ps.length?'':empty('等待提案','经指定决定者批准的方案会同步到知识库。'))
+  ${d?`<p class="muted">知识 #${s.knowledge.find(k=>k.source===d.id)?.id??'未知'} · 适用 ${e(d.task)} · 成果 ${s.files.filter(f=>f.decision===d.id).map(f=>e(f.path)).join('、')||'尚未登记'}</p>`:''}
+  <div class="actions">${p.status==='提案'&&canDecide(task)?btn('批准','approve',p.id,'primary')+btn('驳回','reject',p.id):''}${!t?btn('查看任务','pick',p.task):''}</div></div>`
+ }).join('')||empty('等待提案','在任务中提出方案，经指定决定者批准后同步到知识库。')
 }
-function costs(t){
- const calls=s.calls.filter(c=>!t||c.task===t.id), used=calls.reduce((n,c)=>n+(c.actual||0),0)
- return `<div class="spread"><b>${t?'任务':'项目'}限额 ${money((t||s).cap)}</b><span>已结算 ${money(used)}</span></div>
- <div class="actions">${btn('设置限额','limit',t?.id||'')}${btn((t||s).paused?'恢复派发':'暂停派发','pause',t?.id||'')}</div>
- <p class="muted">任务与项目同时设限时取剩余较小值。未设限额或费用未知时停派。</p>`+
- calls.slice().reverse().map(c=>`<div class="entry">${tag(c.status)} ${e(c.task)} · ${e(c.actor)}　上界 ${c.bound==null?'未知':money(c.bound)} / 实际 ${c.actual==null?'未结算':money(c.actual)} ${e(c.reason)}</div>`).join('')
+function groups(items){
+ const threads=new Map()
+ for(const m of items){
+  if(!threads.has(m.thread))threads.set(m.thread,[])
+  threads.get(m.thread).push(m)
+ }
+ return [...threads.values()].sort((a,b)=>b.at(-1).id-a.at(-1).id)
 }
-const ops={claim:'认领任务',review:'审查通过',accept:'验收完成',return:'退回',reopen:'重新评估',block:'阻塞',cancel:'取消任务',submit:'提交审查',progress:'更新进度',file:'登记文件',propose:'提出方案'}
+function conversation(ms,highlight){
+ const m=ms[0],people=new Set(ms.flatMap(x=>[x.sender,x.to]))
+ return `<section class="thread"><div class="row"><h2>线程 ${m.thread}${view?' · '+e(m.task):''}</h2>
+ <small>${people.size} 人 · ${ms.filter(unresolved).length} 个未解决问题</small>
+ ${view?btn('在任务中打开','pick',m.task,'link push'):''}</div>
+ ${ms.map(x=>`<article data-msg="${x.id}" class="${unresolved(x)?'issue ':''}${highlight===x.id?'marked':''}">
+ <div class="row"><b>${e(x.sender)} → ${e(x.to)}</b><small title="${date(x.at)}">${stamp(x.at)} · #${x.id}${x.reply?' ↳ #'+x.reply:''}</small>
+ ${x.assignee?x.resolved?badge('已解决'):`<small class="amber">◆ 待 ${e(x.assignee)} 解决</small>`:''}</div>
+ <p>${e(x.body)}</p><div class="row"><span class="receipt" title="入库 → 送达 → 处理 → 确认">回执 ${receipts.map((r,i)=>`<i class="${validStage(x)&&i<=x.stage?'filled':''}" title="${r}"></i>`).join('')} ${stageText(x)}</span>
+ <div class="actions push">${btn('回复','reply',x.id,'link')}
+ ${x.to===s.me&&x.assignee===s.me&&!x.resolved&&validStage(x)&&x.stage>=2?btn('解决问题','resolve',x.id):''}
+ ${unread(x)?btn(['确认送达','标为已处理','确认已读'][x.stage],'receipt',x.id,'primary'):''}</div></div></article>`).join('')}</section>`
+}
+function inbox(){
+ const threads=groups(s.messages).filter(ms=>ms.some(m=>m.to===s.me))
+ const active=threads.find(ms=>ms[0].thread===inboxId)||threads.find(ms=>ms.some(unread))||threads[0]
+ inboxId=active?.[0].thread
+ return `<div class="bar"><h1>收件箱</h1><small>待处理 ${s.messages.filter(x=>unread(x)||x.assignee===s.me&&!x.resolved).length}</small><small class="push">连续已读至 #${s.cursor}</small></div>
+ ${active?`<div class="inbox"><aside>${threads.map(ms=>{
+  const m=ms.filter(x=>x.to===s.me).at(-1),n=ms.filter(unresolved).length
+  return `<button class="task ${ms===active?'active':''}" data-op="inbox" data-id="${m.thread}"><small>${e(m.task)} · 线程 ${m.thread}</small><b>${e(m.sender)}</b>
+  <small class="${ms.some(unread)||n?'amber':''}">${ms.some(unread)?'○ 待确认':'● 已确认'}${n?' · '+n+' 未解决':''}</small></button>`
+ }).join('')}</aside><section class="detail">${conversation(active)}</section></div>`:empty('暂无来信','发给你的留言会按线程显示在这里。')}`
+}
+
+function contributors(t){
+ return t.contributors.concat(tasks().filter(x=>x.parent===t.id).flatMap(contributors))
+}
+function reviewState(t){
+ const people=contributors(t),reviewer=s.members[t.reviewer]
+ const signed=t.signatures.findLast(x=>x.frozen===t.frozen&&x.version===t.version)
+ if(!t.independent)return {ok:true,text:'允许自检，未要求独立复核'}
+ if(signed?.independent)return {ok:true,text:'身份不同，已通过独立复核资格校验'}
+ if(!people.length)return {ok:true,text:'要求独立复核，待核对执行身份'}
+ if(people.some(p=>p.id===t.reviewer))return {ok:false,text:'复核者参与执行，不满足独立要求'}
+ if(t.extra.includes('不同型号')&&people.some(p=>!p.model||!reviewer.model||p.model===reviewer.model))
+  return {ok:false,text:'身份不同，未满足不同型号要求'}
+ return {ok:true,text:(owner()?'身份不同':'仅可见贡献者身份不同')+'，待签署校验'+(t.extra.length?' · '+t.extra.join('、'):'')}
+}
+function actions(t){
+ const controls=[],more=[],st=t.state
+ const active=t.holder===s.me&&t.lease>Date.now()/1000&&st==='执行中'
+ const canSign=t.reviewer===s.me&&reviewState(t).ok
+ const before=t.depends.filter(i=>s.tasks[i]?.state!=='已完成')
+ const questions=related(s.messages,t).some(unresolved)
+ let note=st==='执行中'&&t.lease<=Date.now()/1000?'执行权已过期，请负责人重新评估':''
+ if(!ended(t)){
+  if(!paused(t)){
+   if(st==='待认领'){
+    if(before.length)note='等待前置任务 '+before.join('、')
+    else if(t.executors.includes(s.me)&&(!t.independent||s.me!==t.reviewer))controls.push('claim')
+    if(owner())more.push('override')
+   }
+   if(active){
+    if(!tasks().some(x=>x.parent===t.id&&x.state!=='已完成'))controls.push('submit')
+    else note='子任务尚未全部验收'
+    more.push('progress','file')
+   }
+   if(['待审查','待验收'].includes(st)&&canSign){
+    if(questions)note='仍有未解决问题，解决后可签署'
+    else controls.push(st==='待审查'?'review':'accept')
+    controls.push('return')
+   }
+   if(owner()&&['退回','已阻塞','等待处理','执行中'].includes(st))
+    (st==='执行中'?more:controls).push('reopen')
+   more.push('propose')
+  }else note=owner()?'派发已暂停':'当前不可推进任务'
+  if(active)more.push('block')
+  if(owner())more.push('cancel')
+ }
+ if(!controls.length&&more.length&&more[0]==='progress')controls.push(more.shift())
+ return `${note?`<p class="amber">◇ ${e(note)}</p>`:''}<div class="actions">
+ ${controls.map((v,i)=>btn(ops[v],v,'',i?'':'primary')).join('')}
+ ${more.length?`<details class="more"><summary>更多</summary><div>${more.map(v=>btn(ops[v],v,'',v==='cancel'?'red':'')).join('')}</div></details>`:''}</div>`
+}
+function evidence(t){
+ const d=effective(t),files=related(s.files,t),review=reviewState(t)
+ return `<section><h2>当前生效决定</h2>
+ ${d?`<b>${e(d.id)} · v${d.version}</b> ${badge('生效')}<p>${e(d.body)}</p>
+ <small>裁决 ${e(d.signer.id)} · ${stamp(d.signer.at)}${d.replaces?' · 替代 '+e(d.replaces):''}${d.task!==t.id?' · 来自 '+e(d.task):''}</small>`:'<small>暂无生效决定</small>'}
+ <details><summary>提案与历史决定 · ${related(s.proposals,t).length}</summary>${proposals(t)}</details></section>
+ <section><h2>版本与签署</h2><b>v${t.version}</b> ${t.frozen?`冻结 <code title="${e(t.frozen)}">${e(t.frozen.slice(0,8))}</code>`:'未冻结'}
+ <p>复核 ${e(t.reviewer||'未知')} · ${e(ops[t.signatures.findLast(x=>x.frozen===t.frozen&&x.version===t.version)?.action]||'尚未签署')}</p>
+ <small class="${review.ok?'':'red'}">${e(review.text)}</small>
+ <details><summary>复核依据与签署记录</summary><p>${e(t.basis)}</p>${t.frozen?`<code>${e(t.frozen)}</code>`:''}
+ ${t.signatures.map(x=>`<p>v${x.version} · ${e(x.id)} · ${e(ops[x.action])} · ${stamp(x.at)}<br>${e(x.reason)}</p>`).join('')}</details></section>
+ <section><h2>成果文件 <small>${files.length}</small></h2>${files.map(f=>`<div class="entry"><b>${e(f.path)} · v${f.version}</b>
+ <p class="muted">${e(f.author)} · ${e(f.decision||'无决定')} · ${e(f.source)}</p>
+ ${badge(f.integrity)} <code title="${e(f.sha256)}">sha ${e(f.sha256.slice(0,8))}</code>
+ ${f.integrity!=='一致'?'<small class="red">需核查并重新登记</small>':''}</div>`).join('')||'<small>暂无登记</small>'}</section>
+ <section><h2>额度 ${t.paused?badge('已暂停'):''}</h2>${budget(t)}
+ ${owner()&&t.cap==null?`<p class="muted">项目剩余 ${ledger().rest}</p>`:''}
+ <div class="actions">${financeButtons(t)}${btn(owner()?'调用记录':'本人待核账','view',4,'link')}</div></section>`
+}
 function detail(t){
- const cards=Object.values(s.tasks)
- const states={'待认领':['claim','override'],'执行中':['submit','progress','block','reopen'],'待审查':['review','return'],'待验收':['accept','return'],'已阻塞':['reopen'],'等待处理':['reopen'],'退回':['reopen']}
- const controls=states[t.state]||[]
- const plan=t.plan
- const history=s.events.filter(z=>z.task===t.id)
- const children=cards.filter(x=>x.parent===t.id)
- const desc=`
- <p>${e(t.criteria)}</p>
- <div class="note"><div class="spread"><b>协作建议 · ${e(plan.mode)}</b><small>M07-1.0</small></div>
- 预计 ${plan.minutes??'—'} 分钟　当前 ${e(t.mode)}
- <details><summary>比较候选方案</summary>${plan.candidates.map(x=>`<p>${x.mode}　${x.minutes??'—'} 分钟 · ${x.cost??'—'} 点　${e(x.reasons.join('，')||'推荐')}</p>`).join('')}</details></div>
- <h3>执行进度</h3><p>${e(t.progress)} ${e(t.reason)}</p>
- <p class="muted">执行 ${e(t.holder||t.executors.join('、'))} · 决定 ${e(t.decider)} · 复核 ${e(t.reviewer)} · 版本 ${t.version}</p>
- <small>${e(t.basis)}</small>
- ${t.parent?`<p>父任务 ${btn(t.parent,'pick',t.parent)}</p>`:''}
- ${t.depends.length?`<p>前置 ${t.depends.map(k=>btn(k,'pick',k)).join('')}</p>`:''}
- ${children.map(x=>`<p>子任务 ${btn(x.title,'pick',x.id)} ${tag(x.state)}</p>`).join('')}
- ${t.submission?`<h3>提交内容</h3><p>${e(t.submission)}</p>`:''}
- ${t.signatures.map(x=>`<p class="muted">${e(x.id)} · ${e(ops[x.action])} · ${e(x.reason)}</p>`).join('')}
- <div class="actions">${controls.map((v,i)=>btn(ops[v]||'改选方式',v,'',i?'':'primary')).join('')}${states[t.state]?btn('取消任务','cancel','','danger'):''}</div>`
- const files=(t.state==='执行中'?btn('登记文件','file','','primary'):'')+s.files.filter(f=>f.task===t.id).map(f=>`<div class="entry">${tag(f.integrity)} <b>${e(f.path)}</b><p class="muted">${e(f.author)} · v${f.version} · ${e(f.decision||'无决定')} · ${e(f.source)}</p><p class="code">${f.sha256}</p></div>`).join('')
- const body=[()=>desc,()=>btn('＋ 写留言','post','','primary')+messages(s.messages.filter(m=>m.task===t.id)),()=>decisions(t),()=>files||empty('暂无文件'),()=>costs(t),()=>history.reverse().map(x=>`<div class="entry"><small>#${x.seq} · ${date(x.at)} · ${e(x.actor)}</small><p>${e(ops[x.action]||x.action)}　${e(x.detail.reason||x.detail.result.state||x.detail.result.stage)}</p></div>`).join('')][tab]()
- return `<div class="spread"><small>${t.id} · ${date(t.created)}</small>${tag(t.state)}</div><h2>${e(t.title)}</h2>
- <div class="tabs">${['概览','留言','决定','成果','费用','记录'].map((x,i)=>btn(x,'tab',i,i===tab?'on':'')).join('')}</div>${body}`
+ const idx=phases.indexOf(t.state),step=idx>=0?idx:t.state==='退回'?2:t.state==='已阻塞'?1:-1
+ const threads=groups(related(s.messages,t))
+ const children=tasks().filter(x=>x.parent===t.id)
+ const plan=t.plan,d=effective(t)
+ return `<section class="detail">
+ <div class="row"><small>${e(t.id)}　·　创建 ${stamp(t.created)}</small><span class="push">${badge(t.state)}</span></div>
+ <h1>${e(t.title)}</h1>
+ <div class="track">${phases.map((x,i)=>`<div class="${i<step?'past':i===step?'now':''}" ${i===step?'aria-current="step"':''}><i></i>${x}</div>`).join('')}</div>
+ <small>执行 ${e(t.holder||t.executors.join('、'))}　·　决定 ${e(t.decider)}　·　复核 ${e(t.reviewer)}${t.independent?'（独立）':''}</small>
+ ${t.reason||t.state==='等待处理'?`<p class="red">${e(t.state)} · ${e(t.reason||plan.candidates.flatMap(c=>c.reasons).join('，')||'原因未知')}</p>`:''}
+ <details class="compact" id="compact"><summary>证据　${d?e(d.id)+' · v'+d.version:'暂无生效决定'}　${owner()?'余 '+ledger(t.cap==null?null:t).rest:limited}</summary></details>
+ <blockquote><small>验收条件</small><p>${e(t.criteria)}</p></blockquote>
+ ${t.submission?`<p><small>提交内容　</small>${e(t.submission)}</p>`:''}
+ ${t.progress&&!['尚未开始','已认领','已冻结'].includes(t.progress)?`<p>进度 · ${e(t.progress)}</p>`:''}
+ ${t.parent?'父任务 '+btn(t.parent,'pick',t.parent,'link'):''}
+ ${t.depends.length?' 前置 '+t.depends.map(k=>btn(k,'pick',k,'link')).join(''):''}
+ ${children.map(x=>`<p>子任务 ${btn(x.title,'pick',x.id,'link')} ${badge(x.state)}</p>`).join('')}
+ <details class="history"><summary>协作建议 · ${e(plan.mode)}　预计 ${plan.minutes??'未知'} 分钟　/　执行记录</summary>
+ <p>M07-1.0 · 当前 ${e(t.mode)} · ${e(t.progress)}</p>
+ ${plan.candidates.map(x=>`<p>${e(x.mode)}　${x.minutes??'未知'} 分钟 · ${x.cost??'未知'} 点　${e(x.reasons.join('，')||'推荐')}</p>`).join('')}
+ ${related(s.events,t).reverse().map(x=>`<div class="entry"><small>#${x.seq} · ${date(x.at)} · ${e(x.actor)}</small> ${e(ops[x.action]||x.action)}　${e(x.detail.reason||x.detail.result.state||x.detail.result.stage)}</div>`).join('')}</details>
+ ${actions(t)}
+ <div class="discussion row"><h2>讨论 <small>${threads.length} 个线程</small></h2>${btn('＋ 写留言','post','','push')}</div>
+ ${threads.map(ms=>conversation(ms)).join('')||'<p class="muted">还没有留言。</p>'}
+ </section><aside class="evidence">${evidence(t)}</aside>`
 }
-function render(){
- const tasks=Object.values(s.tasks).reverse(), inbox=s.messages.filter(m=>m.to===s.me)
- const pending=inbox.filter(m=>m.stage<3||m.assignee&&!m.resolved).length
- const nav=['任务工作台','收件箱','决定与知识','费用与派发']
- const stats=[['全部任务',tasks.length],['执行中',tasks.filter(t=>t.state==='执行中').length],['待审查 / 验收',tasks.filter(t=>['待审查','待验收'].includes(t.state)).length],['已结算费用',money(s.calls.reduce((n,x)=>n+(x.actual||0),0))]]
- const list=tasks.filter(t=>!filter||t.state===filter)
- const board=tasks.length?`<div class="layout"><div class="box list"><select id="filter" aria-label="按状态筛选"><option value="">所有状态</option>${[...new Set(tasks.map(x=>x.state))].map(st=>`<option ${st===filter?'selected':''}>${st}</option>`).join('')}</select>
- ${list.map(t=>`<button class="task ${selected===t.id?'active':''}" data-op="pick" data-id="${t.id}"><span class="spread"><small>${t.id}</small>${tag(t.state)}</span><b>${e(t.title)}</b><small>${e(t.progress)} · ${e(t.mode)}</small></button>`).join('')}</div>
- <div class="box">${detail(current())}</div></div>`:empty('创建第一张任务卡','写下目标和验收条件，即可领取任务、讨论方案和核对成果。',btn('＋ 新建任务','create','','primary'))
- $('#app').innerHTML=`<aside><div class="logo">${icon(0)}<div>同页<small>AGENT BOARD</small></div></div>
- ${nav.map((x,i)=>`<button data-op="view" data-id="${i}" class="${view===i?'on':''}">${icon(i)}${x} ${i===1&&pending?pending:''}</button>`).join('')}
- <footer>本机工作区<br><small>SQLite · 本地保存</small></footer></aside>
- <main><header><b>${icon(4)}　${e(s.title)}</b><span>${s.paused?tag('已暂停'):tag('本机运行')}　${s.online.length} 个身份在线　${btn('刷新','refresh')}</span></header>
- <div class="spread"><h1>${nav[view]}</h1>${!view&&tasks.length?btn('＋ 新建任务','create','','primary'):''}</div>
- <div class="metrics">${stats.map(([k,v])=>`<div><small>${k}</small><strong>${v}</strong></div>`).join('')}</div>
- ${view?`<div class="box">${view===1?`<h2>待处理 ${pending}</h2><small>连续已读至 #${s.cursor}</small>`+messages(inbox):view===2?decisions():costs()}</div>`:board}</main>`
- const drop=$('#filter')
- if(drop)drop.onchange=()=>{filter=drop.value;selected=tasks.find(t=>!filter||t.state===filter)?.id;render()}
+function queues(){
+ const map=new Map(pending.map(k=>[k,[]]))
+ for(const t of tasks())if(t.reviewer===s.me&&!paused(t)&&pending.slice(0,2).includes(t.state))map.get(t.state).push(t.id)
+ for(const p of s.proposals)if(p.status==='提案'&&canDecide(s.tasks[p.task]))map.get('待裁决').push(p.task)
+ for(const m of s.messages)if(unread(m))map.get('待确认').push(m.task)
+ map.set('待核账',myChecks())
+ return map
 }
+function taskRow(t){
+ const sub=t.reason||[t.depends.length?'前置 '+t.depends.join('、'):'',t.frozen?'冻结 v'+t.version:'',t.independent?'独立复核':'',t.holder||t.executors.join('、')].filter(Boolean).join(' · ')
+ return `<button class="task ${selected===t.id?'active':''}" data-state="${e(t.state)}" data-op="pick" data-id="${e(t.id)}">
+ <b><code>${e(t.id)}</code> ${e(t.title)}</b><span>${badge(t.state)} <small>${e(sub)}</small></span></button>`
+}
+function workspace(q){
+ const all=tasks().reverse(),rank=new Set([...q.values()].flat())
+ const list=all.filter(t=>!filter||(q.has(filter)?q.get(filter).includes(t.id):t.state===filter))
+ if(order==='priority')list.sort((a,b)=>Number(rank.has(b.id))-Number(rank.has(a.id)))
+ const active=list.filter(t=>!ended(t)),done=list.filter(ended)
+ if(!list.some(t=>t.id===selected))selected=active[0]?.id||(filter?done[0]?.id:undefined)
+ const add=owner()?btn('＋ 新建任务','create'):''
+ return `<div class="bar queue"><h2>需要你处理</h2>
+ ${pending.map(k=>`<button data-op="filter" data-id="${k}" aria-pressed="${filter===k}">${badge(k).replace('</span>',` ${q.get(k).length}</span>`)}</button>`).join('')}
+ <button class="push link" data-op="view" data-id="4">${owner()?`额度　余 ${ledger().rest} / 限 ${limitText(s.cap)}`:limited}</button></div>
+ <div class="mobile bar">${btn('☰ 任务列表 · '+list.length,'drawer')}${filter?btn(filter+' ×','filter',filter,'link'):''}<div class="push">${add}</div></div>
+ <div class="layout ${drawer?'show':''}">${drawer?btn('关闭任务列表','drawer','','scrim'):''}
+ <aside class="list"><div class="row"><h2>任务 <small>${list.length}</small></h2><div class="push">${add}</div></div>
+ <div class="row">${dropdown('filter','按状态筛选',[['','所有状态'],...[...new Set([...pending,...all.map(t=>t.state)])].map(k=>[k,k])],filter)}
+ ${dropdown('order','排序',[['priority','需处理优先'],['new','最新优先']],order)}</div>
+ ${active.map(taskRow).join('')}${done.length?`<details class="pastTasks" ${filter||ended(current()||{})?'open':''}><summary>已结束 · ${done.length}</summary>${done.map(taskRow).join('')}</details>`:''}</aside>
+ ${current()?detail(current()):`<section class="blank">${filter?empty('没有符合条件的任务','',btn('清除筛选','filter')):empty(all.length?'当前任务已结束':'暂无任务',all.length?'展开已结束列表查看历史记录。':'填写目标与验收条件，开始协作。',owner()?btn('＋ 新建任务','create','','primary'):'')}</section>`}</div>`
+}
+
+// 时间轴和实时流共享消息 id。筛选只改变视窗，选中的线程仍展示可见全文。
+function board(){
+ const end=Date.now()/1000
+ const items=s.messages.filter(m=>
+  (!filters.actor||[m.sender,m.to].includes(filters.actor))&&
+  (!filters.task||m.task===filters.task)&&(!filters.thread||String(m.thread)===filters.thread)&&
+  (!filters.open||unresolved(m))&&(!filters.window||m.at>=end-60*Number(filters.window)))
+ if(!items.some(m=>m.id===focused))focused=items.findLast(unresolved)?.id??items.at(-1)?.id
+ const choose=(key,label,choices)=>dropdown(key,label,[['',label+' · 全部'],...choices],filters[key])
+ const members=Object.entries(s.members).sort(([a],[b])=>Number(b==='owner')-Number(a==='owner'))
+ chart={items,end,lanes:new Map(members.map(([id],i)=>[id,i])),canvas:items.length>500}
+ return `<div class="bar filters"><h1>留言板</h1>
+ ${choose('actor','身份',members.map(([k])=>[k,k]))}
+ ${choose('task','任务',tasks().map(t=>[t.id,t.id+' · '+t.title]))}
+ ${choose('thread','线程',groups(s.messages).map(ms=>[ms[0].thread,'线程 '+ms[0].thread]))}
+ <button class="toggle" data-op="open" aria-pressed="${filters.open}">仅未解决</button>
+ ${dropdown('window','时间范围',[['45','近 45 分钟'],['','全部时间']],filters.window)}
+ <small class="push">${items.length} 条 · ${items.filter(unresolved).length} 未解决</small></div>
+ <div class="board"><section class="timeline"><div class="row"><h2>泳道时间轴</h2><small id="hint">点箭头查看线程</small></div>
+ <div class="plot"><div class="lanes">${members.map(([k,m])=>`<div><b>${e(k)}</b><small>${e(k==='owner'?'项目负责人':m.kind==='人'?'成员':(m.model||'未知')+' · '+(m.adapter||'未知'))}</small></div>`).join('')}</div>
+ <div id="axis" tabindex="0" role="group" aria-label="消息时间轴" aria-describedby="axisHelp"><div id="paper"></div></div></div>
+ <small id="axisHelp">← → 逐条定位，Home / End 跳至首末条。也可在实时流按回车查看线程。</small>
+ <div class="legend"><span>● 已确认</span><span>○ 待确认</span><span class="amber">◆ 未解决</span><small>箭头指向接收人</small></div>
+ <div id="threadPanel"></div></section>
+ <aside class="live"><div class="row"><h2>实时流</h2><small>最新在上</small></div>
+ <div id="feed">${[...items].reverse().map(m=>`<button class="event ${unresolved(m)?'issue':''}" data-op="focus" data-id="${m.id}">
+ <small>${stamp(m.at,!filters.window)} · ${e(m.sender)} → ${e(m.to)} · #${m.id}</small>
+ <span>${e(m.body.slice(0,160))}${m.body.length>160?'…':''}</span>
+ <small class="${unresolved(m)?'amber':''}">${unresolved(m)?'◆ 未解决':!validStage(m)?'○ 未知':m.stage===3?'● 已确认':'○ 待确认'} · 线程 ${m.thread}</small></button>`).join('')||'<small>没有符合条件的消息</small>'}</div></aside></div>`
+}
+const rowHeight=68
+const pointY=key=>chart.lanes.get(key)*rowHeight+rowHeight/2
+function arrow(p){
+ const {m,x,y,to}=p,up=y>to,loop=y===to
+ const label=`#${m.id} ${date(m.at)} ${m.sender} → ${m.to} · 线程 ${m.thread} · ${unresolved(m)?'未解决':stageText(m)}`
+ return `<button data-op="focus" data-id="${m.id}" title="${e(label)}" aria-label="${e(label)}"
+ class="arrow ${up?'up':''} ${loop?'loop':''} ${unresolved(m)?'issue':m.stage===3?'solid':''}"
+ style="left:${x}px;top:${Math.min(y,to)-(loop?13:0)}px;height:${Math.abs(y-to)||26}px">
+ <i class="shaft"></i><i class="head"></i><i class="dot"></i><i class="ring"></i>
+ ${unresolved(m)?`<span class="caption ${x>chart.width-108?'left':''}">#${m.thread} 未解决</span>`:''}</button>`
+}
+function drawAxis(){
+ const axis=$('#axis'),paper=$('#paper'),{items,end,lanes,canvas}=chart
+ const start=filters.window?end-2700:items.reduce((v,m)=>Math.min(v,m.at),end)
+ const span=Math.max(1,end-start),width=Math.max(axis.clientWidth,320),height=lanes.size*rowHeight
+ // 密集段按发送序号展开，刻度改为消息实时时间，避免伪造均匀的时间间距。
+ const points=items.map(m=>({m,x:Math.round(32+(width-64)*(m.at-start)/span),y:pointY(m.sender),to:pointY(m.to)}))
+ const dense=points.some((p,i)=>i&&p.x-points[i-1].x<26)
+ if(dense)points.forEach((p,i)=>p.x=32+i*Math.max(32,(width-64)/Math.max(1,points.length-1)))
+ Object.assign(chart,{points,width:Math.max(width,(points.at(-1)?.x||0)+32),height,dense})
+ $('#hint').textContent=dense?'按发送顺序展开 · 点箭头查看原时间和线程':'点箭头查看线程'
+ const ticks=[]
+ if(dense){
+  let last=-100
+  for(const p of points)if(p.x-last>=80){ticks.push([p.x,p.m.at]);last=p.x}
+ }else{
+  const step=filters.window?600:Math.max(1,Math.ceil(span/Math.max(2,Math.floor(width/100))))
+  for(let at=Math.ceil(start/step)*step;at<=end;at+=step)ticks.push([32+(width-64)*(at-start)/span,at])
+ }
+ paper.style.width=chart.width+'px'
+ paper.style.height=height+32+'px'
+ paper.className=dense?'dense':''
+ paper.innerHTML=[...lanes.values()].map(i=>`<i class="lane" style="top:${i*rowHeight+rowHeight/2}px"></i>`).join('')+
+ ticks.map(([x,at])=>`<time style="left:${x}px" title="${date(at)}">${stamp(at,false)}</time>`).join('')+
+ (canvas?'<canvas aria-hidden="true"></canvas>':points.map(arrow).join(''))
+ if(canvas){
+  axis.onscroll=paint
+  const c=$('canvas')
+  c.onclick=ev=>{
+   const x=ev.offsetX+axis.scrollLeft,y=ev.offsetY
+   const hit=points.find(p=>Math.abs(x-p.x)<=12&&y>=Math.min(p.y,p.to)-14&&y<=Math.max(p.y,p.to)+14)
+   if(hit)locate(hit.m.id,true,true)
+  }
+  paint()
+ }
+}
+function paint(){
+ const c=$('#paper canvas')
+ if(!c)return
+ const axis=$('#axis'),w=axis.clientWidth,h=chart.height,left=axis.scrollLeft,r=devicePixelRatio
+ if(c.width!==Math.round(w*r)||c.height!==Math.round(h*r)){
+  c.width=Math.round(w*r);c.height=Math.round(h*r)
+  c.style.width=w+'px';c.style.height=h+'px'
+ }
+ const ctx=c.getContext('2d')
+ ctx.setTransform(r,0,0,r,0,0)
+ ctx.clearRect(0,0,w,h)
+ for(const p of chart.points){
+  const {m,y,to}=p,x=p.x-left
+  if(x<-24||x>w+24)continue
+  const dir=Math.sign(to-y)||1,loop=y===to,top=loop?y-12:y,bottom=loop?y+12:to
+  if(m.id===focused){ctx.fillStyle='#e3eee9';ctx.fillRect(x-12,0,24,h)}
+  ctx.fillStyle=ctx.strokeStyle=unresolved(m)?'#a35b0a':'#18594b'
+  ctx.lineWidth=m.id===focused?2.5:1.5
+  ctx.beginPath();ctx.moveTo(x,top)
+  if(loop){ctx.lineTo(x+9,top);ctx.lineTo(x+9,bottom)}
+  ctx.lineTo(x,bottom)
+  ctx.lineTo(x-4,bottom-6*dir);ctx.moveTo(x,bottom);ctx.lineTo(x+4,bottom-6*dir);ctx.stroke()
+  ctx.beginPath()
+  if(unresolved(m)){
+   ctx.moveTo(x-6,top);ctx.lineTo(x,top-6);ctx.lineTo(x+6,top);ctx.lineTo(x,top+6);ctx.closePath()
+  }else ctx.arc(x,top,5,0,2*Math.PI)
+  if(m.stage!==3)ctx.fillStyle='#fff'
+  ctx.fill();ctx.stroke()
+  if(unresolved(m)&&m.id===focused){
+   const text='#'+m.thread+' 未解决'
+   ctx.font='12px "Microsoft YaHei UI",sans-serif'
+   const width=ctx.measureText(text).width
+   const labelX=x+width+12<w?x+9:x-9-width
+   ctx.fillStyle='white'
+   ctx.fillRect(labelX,top-21,width,16)
+   ctx.fillStyle='#945200'
+   ctx.fillText(text,labelX,top-9)
+  }
+ }
+}
+function locate(id,alignFeed=false,announce=false){
+ const p=chart.points.find(x=>x.m.id===id),panel=$('#threadPanel')
+ if(!p){
+  panel.innerHTML=empty('当前范围内没有消息','可切换至全部时间，或清除筛选。',btn('显示全部消息','reset'))
+  return
+ }
+ focused=id
+ const axis=$('#axis')
+ if(p.x<axis.scrollLeft+18||p.x>axis.scrollLeft+axis.clientWidth-18)axis.scrollLeft=p.x-axis.clientWidth/2
+ document.querySelectorAll('[data-op="focus"][aria-current]').forEach(x=>x.removeAttribute('aria-current'))
+ document.querySelectorAll(`[data-op="focus"][data-id="${id}"]`).forEach(x=>x.setAttribute('aria-current','true'))
+ if(chart.canvas)paint()
+ const ms=s.messages.filter(m=>m.thread===p.m.thread)
+ if(panel.dataset.thread!==String(p.m.thread)){
+  panel.dataset.thread=p.m.thread
+  panel.innerHTML=conversation(ms,id)
+ }
+ panel.querySelector('.marked')?.classList.remove('marked')
+ const target=panel.querySelector(`[data-msg="${id}"]`)
+ target.classList.add('marked')
+ reveal(panel,target)
+ if(alignFeed)reveal($('#feed'),$(`.event[data-id="${id}"]`))
+ if(announce){
+  const m=p.m
+  $('#announcement').textContent=`消息 #${id}，${date(m.at)}，${m.sender} 发给 ${m.to}，线程 ${m.thread}，${stageText(m)}${unresolved(m)?'，未解决':''}`
+ }
+}
+function reveal(box,el){
+ const top=el.getBoundingClientRect().top-box.getBoundingClientRect().top
+ if(top<0||top+el.offsetHeight>box.clientHeight){
+  box.scrollTop+=top-8
+  if(box.id==='feed')box.dataset.auto=String(box.scrollTop)
+ }
+}
+function initBoard(){
+ drawAxis()
+ locate(focused,true)
+ $('#axis').onkeydown=ev=>{
+  const currentId=Number(ev.target.closest('.arrow')?.dataset.id)||focused
+  const index=chart.items.findIndex(m=>m.id===currentId)
+  const keys={ArrowLeft:index-1,ArrowRight:index+1,Home:0,End:chart.items.length-1}
+  if(!Object.hasOwn(keys,ev.key)||index<0)return
+  ev.preventDefault()
+  const m=chart.items[keys[ev.key]]
+  if(!m)return
+  locate(m.id,true,true)
+  if(ev.target.closest('.arrow'))$('.arrow[aria-current]')?.focus({preventScroll:true})
+ }
+ const feed=$('#feed')
+ let frame
+ feed.onscroll=()=>{
+  if(feed.dataset.auto===String(feed.scrollTop)){delete feed.dataset.auto;return}
+  cancelAnimationFrame(frame)
+  frame=requestAnimationFrame(()=>{
+   if(!feed.isConnected)return
+   const rect=feed.getBoundingClientRect()
+   const end=feed.scrollTop+feed.clientHeight>=feed.scrollHeight-1
+   let low=0,high=feed.children.length-1
+   while(low<high){
+    const mid=(low+high)>>1
+    if(feed.children[mid].getBoundingClientRect().bottom>rect.top+8)high=mid
+    else low=mid+1
+   }
+   const item=end?feed.lastElementChild:feed.children[low]
+   if(item?.dataset.id)locate(+item.dataset.id)
+  })
+ }
+}
+
+function render(keep=false){
+ const q=queues(),app=$('#app'),y=window.scrollY,positions=new Map()
+ const active=document.activeElement
+ const regions='.list,.detail,.evidence,#feed,#axis,.live'
+ if(keep)for(const el of app.querySelectorAll(regions))positions.set(el.id||el.className,[el.scrollLeft,el.scrollTop])
+ const opened=keep?[...app.querySelectorAll('details[open]')].map(el=>el.querySelector('summary').textContent):[]
+ const pages=[()=>workspace(q),board,inbox,()=>`<section class="page"><h1>决定与知识</h1>${proposals()}</section>`,costs]
+ app.innerHTML=`<header><div class="logo">${icon(0)}Agent工作台</div>
+ <span class="project" title="${e(s.title)}">${e(s.title)} · 本机</span>
+ <nav class="${menu?'expanded':''}">${nav.map((x,i)=>`<button data-op="view" data-id="${i}" ${view===i?'aria-current="page"':''}>${x}${i===2?` <b>${q.get('待确认').length}</b>`:''}</button>`).join('')}</nav>
+ <div class="status push"><small title="${e(s.online.join('、'))}">${s.online.length} 个身份在线</small>
+ <button class="link" id="sync" data-op="refresh" title="刷新本机数据"></button></div>
+ <button data-op="menu" class="mobile" aria-expanded="${menu}">${nav[view]} ▾</button></header>
+ <main>${pages[view]()}</main>`
+ syncStatus()
+ placeEvidence()
+ for(const el of app.querySelectorAll('details'))if(opened.includes(el.querySelector('summary').textContent))el.open=true
+ if(view===1)initBoard()
+ for(const el of app.querySelectorAll(regions)){
+  const pos=positions.get(el.id||el.className)
+  if(pos){el.scrollTo(...pos);if(el.id==='feed')el.dataset.auto=String(el.scrollTop)}
+ }
+ window.scrollTo(0,keep?y:0)
+ // 保留键盘操作位置。跨过 Canvas 阈值时转到同一消息的实时流按钮。
+ if(!active.isConnected){
+  const {op,id}=active.dataset
+  let next=active.id?document.getElementById(active.id):null
+  if(op==='focus'){
+   const cls=active.classList.contains('arrow')&&!chart.canvas?'arrow':'event'
+   next=$(`.${cls}[data-id="${id}"]`)||$('#axis')
+  }else if(op){
+   next=[...app.querySelectorAll('[data-op]')].find(el=>el.dataset.op===op&&el.dataset.id===id&&el.getClientRects().length)
+  }
+  next?.focus({preventScroll:true})
+ }
+}
+function placeEvidence(){
+ const panel=$('.evidence')
+ const parent=matchMedia('(width < 1280px)').matches?$('#compact'):$('.layout')
+ if(panel&&parent!==panel.parentNode)parent.append(panel)
+}
+window.addEventListener('resize',()=>{
+ placeEvidence()
+ if($('#axis')){drawAxis();locate(focused)}
+})
+function syncStatus(){
+ const sync=$('#sync')
+ if(!sync)return
+ sync.classList.toggle('red',!online)
+ sync.textContent=online?'● 已同步 · r'+s.revision:'○ 连接中断 · 重试'
+}
+function animate(old){
+ if(!old||old.revision===s.revision)return
+ const previous=new Map(old.messages.map(m=>[m.id,validStage(m)?m.stage:NaN]))
+ const added=s.messages.filter(m=>!previous.has(m.id))
+ const advances=s.messages.filter(m=>validStage(m)&&m.stage>previous.get(m.id))
+ if(added.length||advances.length)$('#announcement').textContent=`新增 ${added.length} 条消息，${advances.length} 条回执更新，未确认 ${s.messages.filter(unread).length} 条`
+ if(matchMedia('(prefers-reduced-motion: reduce)').matches)return
+ function pulse(m,cls){
+  if(view===1&&chart.canvas){
+   const p=chart.points.find(x=>x.m.id===m.id),axis=$('#axis')
+   if(p&&p.x>=axis.scrollLeft&&p.x<=axis.scrollLeft+axis.clientWidth){
+    $('#paper').insertAdjacentHTML('beforeend',arrow(p))
+    const overlay=$('#paper').lastElementChild
+    overlay.classList.add('overlay')
+    setTimeout(()=>overlay.remove(),600)
+   }
+  }
+  $(`.arrow[data-id="${m.id}"]`)?.classList.add(cls)
+  $(`[data-msg="${m.id}"]`)?.classList.add(cls)
+ }
+ for(const m of added.length>3?added.slice(-1):added)pulse(m,'arrival')
+ for(const m of advances){
+  pulse(m,'advance')
+  const bars=document.querySelectorAll(`[data-msg="${m.id}"] .receipt i`)
+  for(let i=previous.get(m.id)+1;i<=m.stage;i++){
+   if(bars[i])bars[i].style.animationDelay=(i-previous.get(m.id)-1)*120+'ms'
+   bars[i]?.classList.add('light')
+  }
+ }
+}
+function applySnapshot(data,force=false){
+ if(s&&data.revision<s.revision)return
+ const old=s
+ online=true
+ if(!force&&old?.revision===data.revision&&old.online.join()===data.online.join()&&
+  old.files.every((f,i)=>f.integrity===data.files[i]?.integrity)&&
+  !tasks().some(t=>t.holder===s.me&&t.lease<=Date.now()/1000&&t.id===selected&&$('.detail [data-op="block"]'))&&
+  !(view===1&&filters.window&&chart.items.some(m=>m.at<Date.now()/1000-2700))){
+  syncStatus()
+  return
+ }
+ s=data
+ render(!!old)
+ animate(old)
+}
+document.addEventListener('change',ev=>{
+ const {id,value}=ev.target
+ if(id==='filter'){filter=value;selected=null}
+ else if(id==='order')order=value
+ else if(Object.hasOwn(filters,id))filters[id]=value
+ else return
+ render()
+})
+document.addEventListener('keydown',ev=>{
+ if(ev.key==='Escape'&&!$('#modal').open&&(drawer||menu)){drawer=menu=false;render()}
+})
 document.addEventListener('click',async ev=>{
  const button=ev.target.closest('[data-op]')
  if(!button)return
  const {op,id}=button.dataset,t=current(),base={task:t?.id,epoch:t?.epoch,frozen:t?.frozen}
  try{
   if(op==='close')return $('#modal').close()
+
+  if(op==='menu'){menu=!menu;drawer=false;return render(true)}
+  if(op==='drawer'){drawer=!drawer;menu=false;return render(true)}
+  menu=drawer=false
   if(op==='view'){view=+id;return render()}
-  if(op==='tab'){tab=+id;return render()}
-  if(op==='pick'){selected=id;view=tab=0;return render()}
+  if(op==='pick'){if(!button.closest('.list'))filter='';selected=id;view=0;return render()}
+  if(op==='filter'){filter=filter===id?'':id;selected=null;return render()}
+  if(op==='open'){filters.open=!filters.open;return render()}
+  if(op==='reset'){Object.assign(filters,{actor:'',task:'',thread:'',open:false,window:''});return render()}
+  if(op==='focus')return locate(+id,true,true)
+  if(op==='inbox'){inboxId=+id;return render()}
   if(op==='create')return create()
   if(op==='post')return compose(t)
-  if(op==='refresh')return await refresh()
+  if(op==='refresh')return await refresh(true)
   if(op==='limit')return dialog('设置费用上限',inputs('人民币（元，最多六位小数）','amount'),x=>{
     if(!/^\d+(\.\d{1,6})?$/.test(x.amount))throw Error('请输入有效金额')
     return send(op,{task:id||null,value:Math.round(Number(x.amount)*1e6)})
@@ -156,7 +626,7 @@ document.addEventListener('click',async ev=>{
   else {
    let form=['submit','progress','propose'].includes(op)?area('内容'):area('依据或原因','reason')
    if(op==='file')form=inputs('项目内相对路径','path','Workflow/成果.txt')+inputs('文件来源','source')
-   if(op==='override')form=select('选择合规方式','mode',t.plan.candidates.filter(x=>x.minutes!==null&&x.cost<=t.effort&&x.minutes<=t.deadline).map(x=>[x.mode,x.mode]))+form
+   if(op==='override')form=select('选择合规方式','mode',t.plan.candidates.filter(x=>x.reasons.every(r=>['历时较长','同耗时优先低成本和少人'].includes(r))).map(x=>[x.mode,x.mode]))+form
    return dialog(ops[op]||'改选方式',form,x=>send(op,{...base,...x}))
   }
   await refresh()
@@ -170,8 +640,9 @@ async function connect(){
   while(true){
    try{
     const data=await api('board?wait='+s.revision)
-    if(data.revision>s.revision){s=data;filter='';if(!current()) selected=Object.keys(s.tasks).at(-1);render()}
-   }catch{await new Promise(r=>setTimeout(r,3000))}
+
+    applySnapshot(data)
+   }catch{online=false;syncStatus();await new Promise(r=>setTimeout(r,3000))}
   }
  }catch(ex){$('#app').textContent=ex.message}
 }

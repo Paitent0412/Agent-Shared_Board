@@ -76,6 +76,49 @@ class Interface(unittest.TestCase):
         self.assertEqual(s["knowledge"][-1]["version"],2)
         self.assertRaises(ValueError,self.a.send,"submit",self.t,body="stale",epoch=1)
 
+    def test_t5_internal_receipt_stays_private(self):
+        self.owner.send("limit",self.t,value=1000)
+        data=dict(id="mock",bound=10,task=self.t)
+        receipt=self.board.apply("project","a","reserve",data,rid="mock-rid",internal=True)
+        self.assertEqual(receipt["status"],"在途")
+        self.assertRaises(ValueError,self.a.send,"reserve",request_id="mock-rid",**data)
+        self.assertEqual(len(self.owner.read()["calls"]),1)
+
+    def test_t5_finance_visibility(self):
+        self.owner.send("limit", value=71717171)
+        self.owner.send("limit", self.t, value=51515151)
+        self.board.invoke("project","a",self.t,42424242,
+                          lambda:("ok",30303030,{"tokens":29292929}),"paid","run")
+        self.assertRaises(Refused,self.board.invoke,"project","a",self.t,13131313,
+                          lambda:("ok",None,{}),"uncertain","run")
+        self.owner.send("pause",self.t,value=True)
+        for client, expected in ((self.a,[self.t]),(self.b,[]),(self.out,[])):
+            queries=["board","board?after=1"]
+            if client != self.out:
+                queries.append("board?task="+self.t)
+            for query in queries:
+                state=client.request(query)
+                self.assertEqual(state["reconciliation_tasks"],expected)
+                self.assertEqual(state["calls"],[])
+                self.assertNotIn("cap",state)
+                self.assertNotIn("paused",state)
+                self.assertFalse({"limit","pause","reserve","start","settle"} &
+                                 {event["action"] for event in state["events"]})
+                for task in state["tasks"].values():
+                    self.assertNotIn("cap",task)
+                    self.assertNotIn("paused",task)
+                    self.assertFalse(task["work_enabled"])
+                    self.assertNotIn("snapshot",task["plan"])
+                    self.assertTrue(all("cost" not in c for c in task["plan"]["candidates"]))
+                for marker in (71717171,51515151,42424242,30303030,29292929,13131313):
+                    self.assertNotIn(str(marker),json.dumps(state))
+        state=self.owner.read()
+        self.assertEqual(state["cap"],71717171)
+        self.assertEqual(state["tasks"][self.t]["cap"],51515151)
+        self.assertEqual(state["calls"][0]["actual"],30303030)
+        self.assertEqual(state["calls"][1]["status"],"待核账")
+        self.assertTrue(any(e["action"]=="settle" for e in state["events"]))
+
     def test_t4_ledger(self):
         def call(rid,bound):
             return self.board.invoke("project","a",self.t,bound,lambda:("ok",bound,{}),rid,"run")
