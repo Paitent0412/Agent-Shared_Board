@@ -52,6 +52,8 @@ class Deployment(unittest.TestCase):
             self.assertIn("fixture",program(install,mode,"server").parts)
 
     def test_restore_pauses_calls_and_preserves_mapping(self):
+        self.db.apply("a","owner","host_save",dict(actor="assistant",model="m",adapter="local",
+                                              grant="fixture",seconds=3600))
         self.db.apply("a","user","reserve",dict(id="x",task=self.t,bound=1),internal=True)
         self.db.apply("a","user","start",dict(id="x",task=self.t),internal=True)
         stamp=backup(self.data,self.bundle,"personal")["sha256"]
@@ -68,6 +70,8 @@ class Deployment(unittest.TestCase):
             self.assertIsNone(snap["tasks"][self.t]["holder"])
             self.assertRaises(Refused,db.apply,p,"user","submit",dict(task=self.t,epoch=1,body="late"))
         self.assertEqual(db.snapshot("a")["calls"][0]["status"],"待核账")
+        self.assertFalse(db.snapshot("a")["members"]["assistant"]["authorized"])
+        self.assertTrue(self.db.snapshot("a")["members"]["assistant"]["authorized"])
         self.assertEqual(self.db.snapshot("a")["calls"][0]["status"],"已发送")
         self.assertRaises(Refused,restore,self.bundle,self.dest,"personal",stamp)
 

@@ -15,7 +15,11 @@ const current=()=>s.tasks[selected]
 async function api(path,body){
  const res=await fetch('/api/'+path,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined})
  const r=await res.json()
- if(!res.ok)throw Error(r.error)
+ if(!res.ok){
+  const error=Error(r.error)
+  error.expired=res.status===409&&(path.startsWith('board')||body?.action==='heartbeat')
+  throw error
+ }
  return r
 }
 const send=(action,data={})=>api('cmd',{action,data,rid:crypto.randomUUID()})
@@ -27,7 +31,7 @@ const empty=(title,sub='',extra='')=>`<div class="empty">${icon(4)}<h2>${title}<
 const inputs=(label,k,placeholder='',value='',type='text')=>`<label>${label}<input required name="${k}" type="${type}" placeholder="${e(placeholder)}" value="${e(value)}"></label>`
 const area=(label,key='body')=>`<label>${label}<textarea name="${key}" required maxlength="4000"></textarea></label>`
 const select=(label,key,items)=>`<label>${label}<select name="${key}">${items.map(([k,v])=>`<option value="${e(k)}">${e(v)}</option>`).join('')}</select></label>`
-const options=ids=>[...ids].sort((a,b)=>Number(b===s.me)-Number(a===s.me)).map(id=>[id,id==='owner'?'我 · 项目负责人':id])
+const options=ids=>[...ids].sort((a,b)=>Number(b===s.me)-Number(a===s.me)).map(id=>[id,id==='owner'?(s.me==='owner'?'我 · 项目负责人':'项目负责人'):id])
 function dialog(title,html,save){
  $('#form').innerHTML=`<h2>${e(title)}</h2>${html}<p class="bad" id="problem"></p><div class="actions">${btn('取消','close')}<button class="primary">确认</button></div>`
  $('#form').onsubmit=async ev=>{
@@ -44,21 +48,39 @@ function compose(t,reply){
  dialog(reply?'回复留言':'发送定向留言',select('收件人','to',options(reply?[reply.sender===s.me?reply.to:reply.sender]:t.members))+area('内容')+'<label class="check"><input type="checkbox" name="question">交给收件人处理并标记解决</label>',
    x=>send('post',{...x,task:t.id,reply:reply?.id}))
 }
-function create(){
- const choices=items=>[['','无'],...items.map(t=>[t.id,t.id+' '+t.title])]
- const alternates=Object.keys(s.members).length>1?`<details><summary>可接手的执行者</summary>
-  ${options(Object.keys(s.members)).map(([key,label])=>`<label class="check"><input type="checkbox" name="alternates" value="${e(key)}">${e(label)}</label>`).join('')}
+const can=right=>owner()||s.maintenance?.includes(right)
+const available=()=>Object.keys(s.members).filter(id=>s.members[id].active!==false)
+function create(phase=false,parent=''){
+ const choices=items=>[['','无'],...items.map(t=>[t.id,(t.code||t.id)+' '+t.title])]
+ const people=options(available())
+ const heading=phase?'新建阶段卡':parent?'新建阶段内任务':'新建任务'
+ const fields=inputs(phase?'阶段名称':'任务名称','title',phase?'例如 本机调试':'例如 核对接口单位')+area('验收条件','criteria')
+ const parents=tasks().filter(t=>!ended(t)&&!['待审查','待验收'].includes(t.state)&&(owner()||t.phase))
+ const relation=phase?'':parent?`<p>所属阶段　${e(s.tasks[parent].code)} · ${e(s.tasks[parent].title)}</p>`:select('父任务或阶段','parent',choices(parents))
+ if(!owner())return dialog(heading,fields+relation+select('执行者','executor',people)+'<small>由负责人决定和复核，你将作为任务成员跟进。</small>',async x=>{
+  const r=await send('create',{phase,title:x.title,criteria:x.criteria,parent:parent||x.parent||null,executors:[x.executor]})
+  selected=r.task;view=phase?6:0;drawer=false;filter=''
+ })
+ const alternates=people.length>1?`<details><summary>可接手的执行者</summary>
+  ${people.map(([key,label])=>`<label class="check"><input type="checkbox" name="alternates" value="${e(key)}">${e(label)}</label>`).join('')}
   <small>所选身份将成为任务成员。节点访问文件仍须由管理员另行授权。</small></details>`:''
- dialog('新建任务',inputs('任务名称','title','例如 核对接口单位')+area('验收条件','criteria')+
- select('父任务','parent',choices(tasks().filter(t=>!ended(t)&&!['待审查','待验收'].includes(t.state))))+select('前置任务','dep',choices(tasks()))+
+ dialog(heading,fields+relation+'<div id="writeScope"></div>'+select('前置任务','dep',choices(tasks()))+
  inputs('预计工时（分钟）','minutes','','20','number')+alternates+
  `<details><summary>绩效分组</summary>${inputs('任务类型','type','','未知')}${inputs('难度','difficulty','','未知')}${inputs('资源条件','conditions','','未知')}</details>`+
- `<details><summary>执行与复核</summary>${select('执行者','executor',options(Object.keys(s.members)))}${select('决定者','decider',options(Object.keys(s.members)))}${select('复核者','reviewer',options(Object.keys(s.members)))}<label class="check"><input type="checkbox" name="independent">必须由不同身份复核</label><small>单人模式允许自检。强制复核缺人时，任务会进入等待。</small></details>`,
+ `<details><summary>执行与复核</summary>${select('执行者','executor',people)}${select('决定者','decider',people)}${select('复核者','reviewer',people)}<label class="check"><input type="checkbox" name="independent">必须由不同身份复核</label><small>单人模式允许自检。强制复核缺人时，任务会进入等待。</small></details>
+ <details><summary>文本协作区（可选）</summary><label>新增资源名，多个用逗号分开<input name="resources" placeholder="例如 接口说明，验收记录"></label><small>需启用独立复核。将分支执行者加入本卡成员，随后在子卡勾选可写资源。</small></details>`,
  async x=>{
-   const out=await send('create',{...x,executors:[...new Set([x.executor,...new FormData($('#form')).getAll('alternates')])],independent:!!x.independent,depends:x.dep?[x.dep]:[],
+   const resources=Object.fromEntries(splitNames(x.resources).map(name=>[name,'text']))
+   const out=await send('create',{...x,phase,parent:parent||x.parent||null,resources,writes:new FormData($('#form')).getAll('writes'),executors:[...new Set([x.executor,...new FormData($('#form')).getAll('alternates')])],independent:!!x.independent,depends:x.dep?[x.dep]:[],
      jobs:[{job:'J1',minutes:Number(x.minutes),write:'默认工作区',after:[]}]})
-   selected=out.task;view=0;drawer=false;filter=''
+   selected=out.task;view=phase?6:0;drawer=false;filter=''
  })
+ const field=$('#form [name=parent]')
+ function update(){
+  const resources=s.workspaces?.[parent||field?.value]||{}
+  $('#writeScope').innerHTML=Object.keys(resources).map(k=>`<label class="check"><input type="checkbox" name="writes" value="${e(k)}">写入 ${e(k)} · ${resources[k].kind==='text'?'文本':'独占'}</label>`).join('')
+ }
+ field?.addEventListener('change',update);update()
 }
 
 
@@ -286,7 +308,7 @@ function detail(t){
  const children=tasks().filter(x=>x.parent===t.id)
  const plan=t.plan,d=effective(t)
  return `<section class="detail">
- <div class="row"><small>${e(t.id)}　·　创建 ${stamp(t.created)}</small><span class="push">${badge(t.state)}</span></div>
+ <div class="row"><small>${t.code?e(t.code)+' · ':''}${e(t.id)}　·　创建 ${stamp(t.created)}</small><span class="push">${badge(t.state)}</span></div>
  <h1>${e(t.title)}</h1>
  <div class="track">${phases.map((x,i)=>`<div class="${i<step?'past':i===step?'now':''}" ${i===step?'aria-current="step"':''}><i></i>${x}</div>`).join('')}</div>
  <small>执行 ${e(t.holder||t.executors.join('、'))}　·　决定 ${e(t.decider)}　·　复核 ${e(t.reviewer)}${t.independent?'（独立）':''}</small>
@@ -304,7 +326,7 @@ function detail(t){
  ${plan.reevaluate_on?.length?`<p>重新评估 · ${e(plan.reevaluate_on.join('、'))}</p>`:''}
  ${plan.candidates.map(x=>`<p>${e(x.mode)}　${x.minutes??'未知'} 分钟 · ${x.cost??'未知'} 点　${e(x.reasons.join('，')||'推荐')}</p>`).join('')}
  ${related(s.events,t).reverse().map(x=>`<div class="entry"><small>#${x.seq} · ${date(x.at)} · ${e(x.actor)}</small> ${e(ops[x.action]||x.action)}　${e(x.detail.reason||x.detail.result.state||x.detail.result.stage)}</div>`).join('')}</details>
- ${actions(t)}
+ ${actions(t)}${editorTools(t)}
  <div class="discussion row"><h2>讨论 <small>${threads.length} 个线程</small></h2>${btn('＋ 写留言','post','','push')}</div>
  ${threads.map(ms=>conversation(ms)).join('')||'<p class="muted">还没有留言。</p>'}
  </section><aside class="evidence">${evidence(t)}</aside>`
@@ -320,7 +342,7 @@ function queues(){
 function taskRow(t){
  const sub=t.reason||[t.depends.length?'前置 '+t.depends.join('、'):'',t.frozen?'冻结 v'+t.version:'',t.independent?'独立复核':'',t.holder||t.executors.join('、')].filter(Boolean).join(' · ')
  return `<button class="task ${selected===t.id?'active':''}" data-state="${e(t.state)}" data-op="pick" data-id="${e(t.id)}">
- <b><code>${e(t.id)}</code> ${e(t.title)}</b><span>${badge(t.state)} <small>${e(sub)}</small></span></button>`
+ <b><code>${e(t.code||t.id)}</code> ${e(t.title)}</b><span>${badge(t.state)} <small>${e(sub)}</small></span></button>`
 }
 function workspace(q){
  const all=tasks().reverse(),rank=new Set([...q.values()].flat())
@@ -328,13 +350,13 @@ function workspace(q){
  if(order==='priority')list.sort((a,b)=>Number(rank.has(b.id))-Number(rank.has(a.id)))
  const active=list.filter(t=>!ended(t)),done=list.filter(ended)
  if(!list.some(t=>t.id===selected))selected=active[0]?.id||(filter?done[0]?.id:undefined)
- const add=owner()?btn('＋ 新建任务','create'):''
- return `<div class="bar queue"><h2>需要你处理</h2>
+ const add=can('create')?btn('＋ 新建任务','create'):''
+ return `<div class="bar queue"><h2>待处理</h2>
  ${pending.map(k=>`<button data-op="filter" data-id="${k}" aria-pressed="${filter===k}">${badge(k).replace('</span>',` ${q.get(k).length}</span>`)}</button>`).join('')}
  <button class="push link" data-op="view" data-id="4">${owner()?`额度　余 ${ledger().rest} / 限 ${limitText(s.cap)}`:limited}</button></div>
- <div class="mobile bar">${btn('☰ 任务列表 · '+list.length,'drawer')}${filter?btn(filter+' ×','filter',filter,'link'):''}<div class="push">${add}</div></div>
+ <div class="mobile bar">${btn('☰ 任务列表 · '+list.length,'drawer')}${btn('阶段总览','view',6,'link')}${filter?btn(filter+' ×','filter',filter,'link'):''}<div class="push">${add}</div></div>
  <div class="layout ${drawer?'show':''}">${drawer?btn('关闭任务列表','drawer','','scrim'):''}
- <aside class="list"><div class="row"><h2>任务 <small>${list.length}</small></h2><div class="push">${add}</div></div>
+ <aside class="list"><div class="row"><h2>任务 <small>${list.length}</small></h2>${btn('阶段总览','view',6,'link')}<div class="push">${add}</div></div>
  <div class="row">${dropdown('filter','按状态筛选',[['','所有状态'],...[...new Set([...pending,...all.map(t=>t.state)])].map(k=>[k,k])],filter)}
  ${dropdown('order','排序',[['priority','需处理优先'],['new','最新优先']],order)}</div>
  ${active.map(taskRow).join('')}${done.length?`<details class="pastTasks" ${filter||ended(current()||{})?'open':''}><summary>已结束 · ${done.length}</summary>${done.map(taskRow).join('')}</details>`:''}</aside>
@@ -532,7 +554,10 @@ function records(){
  const t=s.tasks[recordTask]||current()||tasks()[0]
  recordTask=t?.id
  const header=`<section class="page records"><h1>决定与知识</h1>
- <div class="row tabs">${recordTabs.map(x=>btn(x,'recordTab',x,x===recordTab?'primary':'')).join('')}</div>`
+ <div class="row tabs">${recordTabs.map(x=>btn(x,'recordTab',x,x===recordTab?'primary':'')).join('')}</div>
+ ${recordTab==='有效记忆'?`<div class="row library"><b>${e(s.library?.name||'项目知识库')}</b>
+ ${can('knowledge')?btn('配置知识库','configureLibrary','','link'):''}
+ <div class="actions push">${(s.library?.topics||[]).map(x=>btn(x,'topic',x,term===x?'primary':'')).join('')}</div></div>`:''}`
  if(recordTab==='决定')return header+proposals()+'</section>'
  if(!t)return header+empty('暂无任务','请先建立任务。')+'</section>'
  const choose=dropdown('recordTask','选择任务',tasks().map(k=>[k.id,k.id+' · '+k.title]),t.id)
@@ -568,13 +593,16 @@ function memoryRows(rows,history=false){
   return `<article class="paper"><div class="row"><b>#${k.id} · ${e(k.kind)} v${k.version} · 摘要 ${k.revision||1}</b>${badge(k.status)}</div>
   <p>${e(k.body)}</p><small>适用 ${e(k.scope)} · 来源 ${e(k.source)} · 签署 ${e(k.signer||'未知')}${k.expires?' · 到期 '+date(k.expires):''}</small>
   ${history?(k.changes||[]).map(x=>`<p>${e(x.signer.id)} · ${e(x.reason)}</p>`).join(''):''}
-  ${edit?'<div class="actions">'+btn('纠错摘录','correct',k.id)+btn('设置过期','expire_memory',k.id)+btn('撤回','withdraw',k.id)+'</div>':''}</article>`
+  ${k.tags?.length?`<p class="tagline">${k.tags.map(tag=>`<span>${e(tag)}</span>`).join('')}<small>整理 · ${e(k.indexed_by)}</small></p>`:''}
+  <div class="actions">${edit?btn('纠错摘录','correct',k.id)+btn('设置过期','expire_memory',k.id)+btn('撤回','withdraw',k.id):''}
+  ${!history&&can('knowledge')?btn('整理标签','tagMemory',k.id):''}</div></article>`
  }).join('')||empty('没有匹配的知识','通过裁决或验收后自动生成。')
 }
+const matchesMemory=k=>[k.body,...(k.tags||[])].some(x=>x.toLowerCase().includes(term.toLowerCase()))
 function memories(t){
  const allowed=owner()||[t.decider,t.reviewer].includes(s.me)
  return `<div class="row"><input id="term" type="search" value="${e(term)}" placeholder="检索有效摘要" aria-label="检索有效摘要">
- ${allowed?btn('追溯历史','past',t.id):''}</div><section id="matches">${memoryRows(related(s.knowledge,t).filter(k=>k.body.includes(term)))}</section>`
+ ${allowed?btn('追溯历史','past',t.id):''}</div><section id="matches">${memoryRows(related(s.knowledge,t).filter(matchesMemory))}</section>`
 }
 function timeline(data){
  const number=x=>x==null?'未知':Number(x.toFixed(3))
@@ -637,13 +665,13 @@ function render(keep=false){
  const regions='.list,.detail,.evidence,#feed,#axis,.live'
  if(keep)for(const el of app.querySelectorAll(regions))positions.set(el.id||el.className,[el.scrollLeft,el.scrollTop])
  const opened=keep?[...app.querySelectorAll('details[open]')].map(el=>el.querySelector('summary').textContent):[]
- const pages=[()=>workspace(q),board,inbox,records,costs]
+ const pages=[()=>workspace(q),board,inbox,records,costs,presence,roadmap]
  app.innerHTML=`<header><div class="logo">${icon(0)}Agent工作台</div>
- <span class="project" title="${e(s.title)}">${e(s.title)} · 本机</span>
+ ${owner()?`<button class="project" data-op="folder" title="在资源管理器中打开 ${e(s.title)}">▱　${e(s.title)}</button>`:`<span class="project" title="${e(s.title)}">${e(s.title)}</span>`}
  <nav class="${menu?'expanded':''}">${nav.map((x,i)=>`<button data-op="view" data-id="${i}" ${view===i?'aria-current="page"':''}>${x}${i===2?` <b>${q.get('待确认').length}</b>`:''}</button>`).join('')}</nav>
- <div class="status push"><small title="${e(s.online.join('、'))}">${s.online.length} 个身份在线</small>
+ <div class="status push"><button class="presence-link" data-op="view" data-id="5" title="当前在线 · ${e(s.online.join('、'))}" aria-label="当前在线　${s.online.length} 个身份"><i></i>${s.online.length} 在线</button>
  <button class="link" id="sync" data-op="refresh" title="刷新本机数据"></button></div>
- <button data-op="menu" class="mobile" aria-expanded="${menu}">${nav[view]} ▾</button></header>
+ <button data-op="menu" class="mobile" aria-expanded="${menu}">${nav[view]||pagesTitle[view]} ▾</button></header>
  <main>${pages[view]()}</main>`
  syncStatus()
  placeEvidence()
@@ -716,7 +744,7 @@ function applySnapshot(data,force=false){
  if(s&&data.revision<s.revision)return
  const old=s
  online=true
- if(!force&&old?.revision===data.revision&&old.online.join()===data.online.join()&&
+ if(!force&&view!==5&&old?.revision===data.revision&&old.online.join()===data.online.join()&&
   old.events.at(-1)?.seq===data.events.at(-1)?.seq&&Object.keys(old.members).length===Object.keys(data.members).length&&
   old.knowledge.length===data.knowledge.length&&
   !tasks().some(t=>t.meetings?.at(-1)?.phase!==data.tasks[t.id]?.meetings?.at(-1)?.phase)&&
@@ -733,7 +761,7 @@ function applySnapshot(data,force=false){
 document.addEventListener('input',ev=>{
  if(ev.target.id==='term'){
   term=ev.target.value
-  $('#matches').innerHTML=memoryRows(s.knowledge.filter(k=>k.task===recordTask&&k.body.includes(term)))
+  $('#matches').innerHTML=memoryRows(s.knowledge.filter(k=>k.task===recordTask&&matchesMemory(k)))
  }
 })
 document.addEventListener('change',ev=>{
@@ -754,6 +782,8 @@ document.addEventListener('click',async ev=>{
  const {op,id}=button.dataset,t=current(),base={task:t?.id,epoch:t?.epoch,frozen:t?.frozen}
  try{
   if(op==='close')return $('#modal').close()
+  if(op==='folder')return await api('folder',{})
+  if(Object.hasOwn(extraActions,op))return await extraActions[op](id)
   if(['play','past','recordTab'].includes(op)||Object.hasOwn(recordOps,op))return await recordAction(op,id)
 
   if(op==='menu'){menu=!menu;drawer=false;return render(true)}
@@ -795,14 +825,180 @@ async function connect(){
  try{
   await send('heartbeat')
   await refresh()
-  setInterval(()=>send('heartbeat').catch(()=>notice('等待本地服务恢复')),20000)
+  const pulse=setInterval(()=>send('heartbeat').catch(()=>notice('等待本地服务恢复')),20000)
   while(true){
    try{
     const data=await api('board?wait='+s.revision)
 
     applySnapshot(data)
-   }catch{online=false;syncStatus();await new Promise(r=>setTimeout(r,3000))}
+   }catch(ex){
+    if(ex.expired){
+     clearInterval(pulse)
+     sessionStorage.removeItem('agentboard')
+     $('#modal').close();$('#issued').close();$('#form').replaceChildren()
+     $('#app').textContent='入口已失效，请向负责人申请新入口。'
+     return
+    }
+    online=false;syncStatus();await new Promise(r=>setTimeout(r,3000))
+   }
   }
  }catch(ex){$('#app').textContent=ex.message}
+}
+
+const pagesTitle={5:'当前在线',6:'阶段总览'}
+const splitNames=value=>value.split(/[,，\n]/).map(x=>x.trim()).filter(Boolean)
+function presence(){
+ const ids=Object.keys(s.members).sort((a,b)=>Number(s.online.includes(b))-Number(s.online.includes(a)))
+ const active=ids.filter(id=>s.members[id].active)
+ const agents=ids.filter(id=>s.members[id].kind==='Agent')
+ const busy=tasks().filter(t=>t.holder&&t.state==='执行中'&&t.lease>Date.now()/1000)
+ return `<section class="overview">
+ <div class="row page-head"><div><small>项目 / ${e(s.title)}</small><h1>当前在线</h1></div>
+ <div class="actions push">${btn('返回工作台','view',0,'link')}${owner()?btn('＋ 登记受信宿主','registerHost','','primary'):''}</div></div>
+ <div class="summary-band"><div><small>在线身份</small><strong>${s.online.length} <small>/ ${ids.length}</small></strong></div>
+ <div><small>在线 Agent</small><strong>${agents.filter(i=>s.online.includes(i)).length} <small>/ ${agents.length}</small></strong></div>
+ <div><small>可见执行任务</small><strong>${busy.length}</strong></div>
+ <div><small>已停用或到期</small><strong>${ids.length-active.length}</strong></div></div>
+ <div class="row"><h2>项目成员</h2><small class="push">最近 35 秒内有心跳即在线 · 在线不代表模型在运行</small></div>
+ ${s.instruction?`<blockquote><b>维护委托</b><p>${e(s.instruction)}</p><small>${rightsText(s.maintenance)}</small></blockquote>`:''}
+ <div class="people">${ids.map(id=>{
+  const m=s.members[id],here=s.online.includes(id),h=m.host
+  const work=busy.filter(t=>t.holder===id)
+  const state=!m.authorized?'已撤销':!m.active?'到期或不可用':here?'在线':h&&!h.issued?'待签发':'离线'
+  return `<article class="person"><div class="row"><div class="avatar">${e(id.slice(0,1).toUpperCase())}</div>
+  <div><b>${e(id)}${s.me===id?' · 我':''}</b><br><small>${id==='owner'?'项目负责人':e(m.kind)}</small></div>
+  <span class="push badge ${here?'green':!m.active?'red':'neutral'}">${here?'●':'○'} ${state}</span></div>
+  <p>${m.kind==='Agent'?e(m.model)+'　·　'+e(m.adapter):'本机工作台'}</p>
+  <small>${m.seen?'最后心跳 '+stamp(m.seen):here?'心跳有效':'未收到有效心跳'}${m.until?'　·　授权至 '+stamp(m.until):''}</small>
+  <div class="worklinks">${work.map(t=>btn((t.code||t.id)+' '+t.title,'pick',t.id,'link')).join('')||'<small>暂无可见执行任务</small>'}</div>
+  ${h?`<small>${rightsText(h.rights)}</small><div class="actions">
+   ${m.active?btn(h.issued?'重新签发':'签发入口','issueHost',id,'primary'):''}
+   ${btn('编辑授权','registerHost',id)}${m.authorized?btn('撤销','revokeHost',id,'link red'):''}</div>`:''}</article>`
+ }).join('')}</div>
+ ${owner()?'<p class="muted">入口只在当前本机服务有效。登记身份不会自动启动模型或产生调用费用。</p>':''}</section>`
+}
+function rightsText(rights){
+ return rights.map(x=>x==='create'?'创建阶段与任务':'配置知识库与标签').join(' · ')||'普通任务成员'
+}
+function registerHost(id){
+ const m=s.members[id],h=m?.host,attr=id?'readonly':''
+ dialog(id?'编辑授权 · '+id:'登记受信宿主',`<p class="muted">为一个独立 Agent 绑定身份。请勿填写密钥或口令。</p>
+ <label>身份编号<input required name="actor" ${attr} value="${e(id)}" placeholder="例如 codex-dev" pattern="[A-Za-z][A-Za-z0-9_\\-]{0,63}"></label>
+ <label>模型标识<input required name="model" ${attr} value="${e(m?.model)}" placeholder="按实际登记，未核实请填未知"></label>
+ <label>接入方式<input required name="adapter" ${attr} value="${e(m?.adapter)}" placeholder="例如 Codex 本机客户端"></label>
+ ${inputs('授权依据与范围','grant','仅填写批准处理的内容',m?.grant||'')}
+ <label>自保存起有效（小时）<input type="number" min="1" max="8760" required name="hours" value="8"></label>
+ <details class="admin"><summary>高级 · Agent 维护</summary>
+ <label class="check"><input type="checkbox" name="allowCreate" ${h?.rights.includes('create')?'checked':''}>允许创建阶段卡与任务卡</label>
+ <label class="check"><input type="checkbox" name="allowKnowledge" ${h?.rights.includes('knowledge')?'checked':''}>允许配置项目知识库与可见条目的标签</label>
+ <label>维护指令（授权时必填）<textarea name="brief" maxlength="1000" placeholder="例如 将迭代拆成任务并按模块整理知识">${e(h?.brief)}</textarea></label>
+ <small>不授予审批、签发、费用或系统操作权限。</small></details>
+ ${id?'<p class="amber">保存后旧入口立即失效，需要重新签发。</p>':''}`,
+ x=>send('host_save',{actor:x.actor,model:x.model,adapter:x.adapter,grant:x.grant,seconds:+x.hours*3600,epoch:h?.epoch,
+     rights:[...(x.allowCreate?['create']:[]),...(x.allowKnowledge?['knowledge']:[])],brief:x.brief}))
+}
+function issueHost(id){
+ const host=s.members[id].host
+ dialog('签发入口 · '+id,inputs('接入会话编号','session','按实际会话填写',crypto.randomUUID())+
+ '<small>默认生成本次本机接入会话号。已有真实会话号时请替换。重签后原入口立即失效。</small>',async x=>{
+  const result=await api('entry',{actor:id,epoch:host.epoch,session:x.session})
+  $('[data-op=copyEntry]').textContent='复制入口'
+  $('#issued input').value=result.entry
+  $('#issued').showModal()
+ })
+}
+$('#issued').addEventListener('close',()=>{$('#issued input').value=''})
+function roadmap(){
+ const list=tasks(),stages=list.filter(t=>t.phase)
+ const other=list.filter(t=>!t.phase&&!t.parent)
+ return `<section class="overview">
+ <div class="row page-head"><div><small>项目 / ${e(s.title)}</small><h1>阶段总览</h1></div>
+ <div class="actions push">${btn('返回工作台','view',0,'link')}${can('create')?btn('＋ 新建阶段卡','phase','','primary'):''}</div></div>
+ <p class="muted">按阶段拆分工作。进度按可见的直属任务验收数计算，阶段卡须单独验收。</p>
+ ${stages.map(t=>{
+  const kids=list.filter(k=>k.parent===t.id),done=kids.filter(ended=>ended.state==='已完成').length
+  return `<article class="milestone"><div class="row"><code>${e(t.code)}</code>
+   ${btn(t.title,'pick',t.id,'phase-title')}${badge(t.state)}
+   <div class="push">${can('create')&&!ended(t)&&!['待审查','待验收'].includes(t.state)&&!paused(t)?btn('＋ 添加任务','phaseTask',t.id):''}</div></div>
+   <p>${e(t.criteria)}</p><div class="row"><progress aria-label="已验收任务" max="${kids.length||1}" value="${done}"></progress><small>${done} / ${kids.length} 已验收</small></div>
+   ${kids.map(taskRow).join('')||'<p class="muted">暂无可见任务卡</p>'}</article>`
+ }).join('')||empty('尚无阶段卡','新建第一张阶段卡，随后添加阶段内任务。')}
+ ${other.length?`<details class="milestone"><summary>其他顶层任务 · ${other.length}</summary>${other.map(taskRow).join('')}</details>`:''}
+ </section>`
+}
+
+const headOf=r=>({version:r.versions.length,sha256:r.versions.at(-1)?.sha256??null})
+const published=r=>r.drafts.find(d=>d.id===r.versions.at(-1)?.source)?.content||''
+function editorTools(t){
+ const tools=[]
+ if(t.phase&&can('create')&&!ended(t)&&!paused(t)&&!['待审查','待验收'].includes(t.state))
+  tools.push(btn('＋ 添加阶段任务','phaseTask',t.id))
+ if(!paused(t)&&t.holder===s.me&&t.lease>Date.now()/1000&&t.state==='执行中'&&!t.remote){
+  for(const name of t.writes||[]){
+   const r=s.workspaces[t.parent]?.[name]
+   if(r?.kind!=='text')continue
+   tools.push(btn('编辑 · '+name,'editText',name))
+   for(const draft of r.drafts.filter(d=>d.task===t.id&&d.epoch===t.epoch&&!d.obsolete&&['草稿','冲突'].includes(d.status)))
+    tools.push(btn((draft.status==='冲突'?'重验':'合并')+' · '+name+' #'+draft.id,'mergeText',name+':'+draft.id))
+  }
+ }
+ if(!paused(t)&&t.decider===s.me)for(const [name,r] of Object.entries(s.workspaces?.[t.id]||{})){
+  if(r.kind==='text')for(const c of r.conflicts.filter(x=>!x.merged&&!x.obsolete))
+   tools.push(btn('裁决冲突 · '+name+' #'+c.id,'resolveText',name+':'+c.id))
+ }
+ return tools.length?`<div class="actions editor-tools">${tools.join('')}</div>`:''
+}
+function editText(name){
+ const t=current(),r=s.workspaces[t.parent][name],base=headOf(r),decision=effective(t)?.id??null
+ dialog('编辑文本 · '+name,`<small>以 v${base.version} 为基线，保存后须单独合并。</small><label>草稿<textarea class="editor" name="content" maxlength="64000" required></textarea></label>`,async x=>{
+   const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(x.content))
+   const sha256=Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('')
+   const out=await send('stage',{task:t.id,epoch:t.epoch,resource:name,base,decision,content:x.content,sha256})
+   notice('已保存草稿 #'+out.draft+'，请核对后合并')
+ })
+ $('#form .editor').value=published(r)
+}
+function mergeText(id){
+ const [name,index]=id.split(':'),t=current(),r=s.workspaces[t.parent][name],d=r.drafts[+index-1]
+ const base=d.status==='冲突'?headOf(r):d.base,rule=r.conflicts.find(c=>c.draft===d.id)?.rulings.at(-1)
+ dialog('确认合并 · '+name,`<small>当前 v${r.versions.length}　·　草稿 #${d.id}</small>
+ <h2>当前文本</h2><p>${e(published(r)||'暂无')}</p><h2>分支草稿</h2><p>${e(d.content)}</p>
+ ${rule?`<p>裁决采用${rule.choice==='draft'?'分支草稿':'当前文本'} · ${e(rule.reason)}</p>`:''}`,async()=>{
+  const result=await send('merge',{task:t.id,epoch:t.epoch,resource:name,draft:d.id,sha256:d.sha256,base,decision:d.decision})
+  notice(result.status==='冲突'?'检测到冲突，请由父卡决定者裁决后重验':'已合并至 v'+result.base.version)
+ })
+}
+function resolveText(id){
+ const [name,index]=id.split(':'),t=current(),r=s.workspaces[t.id][name],c=r.conflicts[+index-1]
+ dialog('裁决冲突 · '+name,`<h2>当前文本</h2><p>${e(published(r))}</p><h2>分支草稿</h2><p>${e(r.drafts[c.draft-1].content)}</p>`+
+  select('采用版本','choice',[['head','当前文本'],['draft','分支草稿']])+area('理由','reason'),
+  x=>send('choose',{...x,task:t.id,resource:name,conflict:c.id,base:headOf(r)}))
+}
+const extraActions={
+ registerHost,issueHost,editText,mergeText,resolveText,
+ revokeHost:id=>{
+  const epoch=s.members[id].host.epoch
+  dialog('撤销入口 · '+id,'<p>该身份将无法再读取或操作项目。正在执行的任务请核对未结动作后另行交接。</p>',()=>send('host_revoke',{actor:id,epoch}))
+ },
+ hideEntry:()=>$('#issued').close(),
+ copyEntry:async()=>{
+  const field=$('#issued input')
+  try{await navigator.clipboard.writeText(field.value);$('[data-op=copyEntry]').textContent='已复制'}
+  catch{field.focus();field.select();$('[data-op=copyEntry]').textContent='请按 Ctrl+C'}
+ },
+ phase:()=>create(true),phaseTask:id=>create(false,id),
+ topic:x=>{term=term===x?'':x;render()},
+ configureLibrary:()=>{
+  const lib=s.library
+  dialog('配置项目知识库',inputs('名称','name','',lib?.name||'项目知识库')+
+   `<label>快捷分类（逗号分开）<input name="topics" value="${e((lib?.topics||[]).join('，'))}"></label>
+   <small>名称和分类对项目成员可见，按正文或标签筛选当前任务。不改变知识的读取权限。</small>`+
+   area('依据','reason'),x=>send('configure_library',{...x,topics:splitNames(x.topics),revision:lib?.revision||0}))
+ },
+ tagMemory:id=>{
+  const k=s.knowledge.find(v=>v.id===+id)
+  dialog('整理知识标签',`<label>标签（逗号分开，留空清除）<input name="tags" value="${e((k.tags||[]).join('，'))}"></label>`+
+   area('整理依据','reason'),x=>send('index_memory',{id:k.id,task:k.task,revision:k.index_revision||0,tags:splitNames(x.tags),reason:x.reason}))
+ }
 }
 connect()

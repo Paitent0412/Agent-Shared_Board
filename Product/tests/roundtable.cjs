@@ -23,8 +23,7 @@ with Service(b,"demo") as s:
     s.shutdown()
 `
 async function main(){
- const dir=path.resolve(process.argv[2]||'.')
- assert.ok(['P04/P04-T4','P05/P05-T4'].some(t=>path.dirname(dir)===path.resolve('Workflow/工作记录',t)))
+ const dir=require('./run_directory.cjs')(['P04-T4','P05-T4'])
  const temp=path.join(dir,'临时环境')
  const photos=path.join(dir,'截图')
  for(const d of [temp,photos])fs.mkdirSync(d,{recursive:true})

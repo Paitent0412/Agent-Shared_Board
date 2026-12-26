@@ -29,6 +29,30 @@ class Service(ThreadingHTTPServer):
         self.keys[key]=(actor,session,self.board.generation(self.pid,actor))
         return key
 
+    def host_entry(self, session, data):
+        # 用同一笔签发事务的代次绑定入口。并发重签不能让较早的入口重新生效。
+        result=self.board.apply(self.pid,OWNER,"host_issue",data,session=session,internal=True)
+        key=secrets.token_urlsafe(32)
+        actor=result["actor"]
+        stamp=(result["generation"],result["epoch"])
+        with self.changed:
+            for old,(who,_,generation) in list(self.keys.items()):
+                if who==actor and isinstance(generation,tuple) and generation<stamp:
+                    del self.keys[old]
+            self.keys[key]=(actor,data["session"].strip(),stamp)
+        return {"entry":self.url+"/#"+key}
+
+    def open_folder(self):
+        with self.board.tx() as c:
+            _,root=self.board.load(c,self.pid,OWNER)
+        folder=Path(root)
+        require(folder.is_dir() and folder.resolve()==folder,"项目目录已移动或不可用")
+        try:
+            os.startfile(str(folder),"explore")
+        except (OSError,AttributeError):
+            raise Refused("无法打开资源管理器，请检查项目目录") from None
+        return {"opened":True}
+
     @property
     def url(self):
         return f"http://127.0.0.1:{self.server_port}"
@@ -60,8 +84,9 @@ class Handler(BaseHTTPRequestHandler):
                 mime = {"index.html":"text/html","app.js":"text/javascript","style.css":"text/css"}[file]
                 return self.send((WEB/file).read_bytes(),mime=mime+"; charset=utf-8")
             auth = self.headers.get("Authorization","")
-            require(auth.startswith("Bearer ") and auth[7:] in s.keys,"请使用启动器打开工作台")
-            actor,session,generation = s.keys[auth[7:]]
+            identity=s.keys.get(auth[7:])
+            require(auth.startswith("Bearer ") and identity,"请使用启动器打开工作台")
+            actor,session,generation = identity
             args = dict(urllib.parse.parse_qsl(route.query))
             require(args.get("project",s.pid)==s.pid,"跨项目请求被拒绝")
             if self.command=="GET" and route.path in ("/api/replay","/api/knowledge"):
@@ -81,12 +106,19 @@ class Handler(BaseHTTPRequestHandler):
             require(0<size<=128000 and self.headers.get_content_type()=="application/json","只接受小型 JSON")
             # 读完已鉴权且限长的请求体再拒绝错误路径，避免 Windows 关闭时丢失错误响应。
             raw = self.rfile.read(size)
-            require(route.path=="/api/cmd","接口不存在")
             body = json.loads(raw)
             require(body.get("project",s.pid)==s.pid,"跨项目请求被拒绝")
-            result=s.board.apply(s.pid,actor,body["action"],body.get("data",{}),
-                                 body["rid"],session=session,generation=generation)
-            if body["action"]!="heartbeat":
+            if route.path=="/api/folder":
+                require(actor==OWNER and not set(body)-{"project"},"仅负责人可打开本项目目录")
+                return self.send(s.open_folder())
+            if route.path=="/api/entry":
+                require(actor==OWNER,"仅负责人可签发入口")
+                result=s.host_entry(session,body)
+            else:
+                require(route.path=="/api/cmd","接口不存在")
+                result=s.board.apply(s.pid,actor,body["action"],body.get("data",{}),
+                                     body["rid"],session=session,generation=generation)
+            if route.path=="/api/entry" or body["action"]!="heartbeat":
                 with s.changed:
                     s.revision+=1
                     s.changed.notify_all()
@@ -134,17 +166,42 @@ def main():
     p.add_argument("--data",type=Path,default=Path(os.environ.get("LOCALAPPDATA",Path.home()))/"AgentBoard")
     p.add_argument("--port",type=int,default=0)
     p.add_argument("--no-browser",action="store_true")
+    p.add_argument("--check",action="store_true",help="检查 Python 和目录选择器或指定项目，不启动服务")
     args=p.parse_args()
+    version=sys.version.split()[0]
+    if sys.version_info[:3]!=(3,14,6):
+        warning=f"当前 Python {version}，已验证版本为 3.14.6。可为启动器指定 AGENTBOARD_PYTHON。"
+        if args.check:
+            p.error(warning)
+        print(warning,file=sys.stderr)
+    if args.check:
+        print(f"Python {version} / SQLite {sqlite3.sqlite_version}")
     if not args.root:
-        from tkinter import Tk, filedialog
-        app=Tk()
-        app.withdraw()
-        selection=filedialog.askdirectory(title="选择受管项目根目录",mustexist=True)
-        app.destroy()
+        try:
+            from tkinter import Tk, TclError, filedialog
+        except ImportError:
+            p.error("缺少 Tk 目录选择器，请安装含 Tk 的 Python 或用 --root 指定项目目录")
+        try:
+            app=Tk()
+        except TclError:
+            p.error("Tk 目录选择器初始化失败，请检查安装或用 --root 指定项目目录")
+        try:
+            app.withdraw()
+            if args.check:
+                print("Tk",app.tk.call("info","patchlevel"))
+                return
+            selection=filedialog.askdirectory(title="选择受管项目根目录",mustexist=True)
+        finally:
+            app.destroy()
         if not selection:
             return
         args.root=Path(selection)
+    if not args.root.is_dir() or not os.access(args.root,os.R_OK | os.W_OK):
+        p.error("项目目录不存在或不可读写，请重新选择")
     root=args.root.resolve(strict=True)
+    if args.check:
+        print("项目目录检查通过")
+        return
     if any(x.name.casefold()=="workflow" for x in args.data.resolve().parents) or args.data.name.casefold()=="workflow":
         p.error("正式数据目录必须独立于 Workflow")
     if args.data.resolve().is_relative_to(Path(__file__).resolve().parents[1]):

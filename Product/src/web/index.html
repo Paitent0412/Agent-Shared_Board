@@ -4,4 +4,10 @@
 <body><div id="app">正在连接本地工作台…</div>
 <div id="announcement" role="status" aria-live="polite" aria-atomic="true"></div>
 <dialog id="modal"><form id="form"></form></dialog><output hidden id="toast"></output>
+<dialog id="issued" aria-labelledby="issued-title">
+<h2 id="issued-title">专属入口已签发</h2>
+<p>只交给该身份的受信宿主。任何持有此地址的人都能以该身份操作。关闭后无法再次查看，重新签发会使旧入口失效。</p>
+<input type="text" aria-label="专属入口" readonly>
+<div class="actions"><button data-op="copyEntry">复制入口</button><button class="primary" data-op="hideEntry">关闭并清除</button></div>
+</dialog>
 <script type="module" src="/app.js"></script></body></html>

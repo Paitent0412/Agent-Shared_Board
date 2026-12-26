@@ -255,3 +255,46 @@ canvas{position:sticky;left:0;cursor:pointer}
 .records .paper>.entry{margin-top:10px}
 .records .row input{max-width:190px}
 .records p{white-space:pre-wrap}
+
+/* 项目视图与在线成员 */
+button.project{border:0;border-left:1px solid var(--line);border-radius:0;padding:4px 0 4px 12px;color:var(--brand)}
+.presence-link{display:flex;gap:6px;align-items:center;border-radius:20px;color:var(--brand);background:#edf6f1;border:1px solid #dceae1;padding:3px 10px}
+.presence-link i{width:7px;height:7px;border-radius:50%;background:var(--green)}
+.overview{max-width:1100px;padding:32px;margin:auto}
+.page-head{margin-bottom:20px}
+.page-head h1{font-size:23px;letter-spacing:.02em}
+.summary-band{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;background:var(--brand);border-radius:14px;padding:22px 26px;margin:0 0 26px}
+.summary-band div+div{border-left:1px solid #ffffff38;padding-left:24px}
+.summary-band small{color:#d5e9df}
+.summary-band strong{display:block;color:white;font-size:27px;line-height:1.35;margin-top:6px;font-weight:500}
+.people{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:16px;margin:16px 0}
+.person,.milestone{border:1px solid var(--line);border-radius:12px;padding:18px;min-width:0}
+.person{display:flex;flex-direction:column;align-items:stretch}
+.person .row>div:nth-child(2){min-width:0;flex:1}
+.person p{margin-top:16px}
+.person .actions{margin-top:14px}
+.avatar{display:grid;place-items:center;background:var(--selected);color:var(--brand);width:40px;height:40px;border-radius:12px;font-size:18px;font-weight:600}
+.worklinks{margin:14px 0 10px;border-top:1px solid var(--line);padding-top:12px;flex:1}
+.worklinks button,.phase-title{white-space:normal;text-align:left}
+.admin{padding:10px 12px;border-radius:8px;background:var(--wash)}
+.milestone{margin:18px 0}
+.milestone>.row>code,.tagline span{background:var(--selected);border-radius:5px;color:var(--brand);padding:3px 8px}
+.milestone .phase-title{font-size:16px;font-weight:600;border:0;padding:4px 6px}
+.milestone>p{color:var(--muted)}
+.milestone progress{accent-color:var(--accent);height:10px;flex:1;width:100%;min-width:60px}
+.milestone>.row+.task{margin-top:16px}
+.tagline{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.library{margin-block:14px;background:var(--wash);padding:12px;border-radius:10px}
+.library button{white-space:normal}
+.editor-tools{border-top:1px solid var(--line);padding-top:12px;margin-top:12px}
+dialog:has(.editor){width:min(760px,95vw)}
+form .editor{min-height:40vh;font-family:Consolas,"Microsoft Yahei",monospace}
+#issued input{width:100%;margin:8px 0 12px}
+#issued .actions{justify-content:flex-end}
+@media(max-width:680px){
+ .overview{padding:16px}
+ .page-head>.push{margin-left:0}
+ .summary-band{grid-template-columns:1fr 1fr;padding:18px}
+ .summary-band div:nth-child(3){border:0;padding:0}
+ .milestone{padding:12px}
+}

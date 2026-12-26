@@ -13,6 +13,16 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class Client:
+    @classmethod
+    def from_entry(cls, entry):
+        """仅接受本机签发的完整入口，凭据不进入请求路径或日志。"""
+        link = urlsplit(entry.strip())
+        if (link.scheme!="http" or link.hostname!="127.0.0.1" or not link.port
+                or link.netloc!=f"127.0.0.1:{link.port}" or link.path!="/" or link.query
+                or not link.fragment or not all(c.isascii() and (c.isalnum() or c in "_-") for c in link.fragment)):
+            raise ValueError("请使用本机签发的专属入口")
+        return cls(f"http://{link.netloc}",link.fragment)
+
     def __init__(self, url, token):
         u = urlsplit(url)
         if u.scheme!="http" or u.hostname!="127.0.0.1" or not u.port:
@@ -42,10 +52,15 @@ class Client:
 
     def until(self, select, timeout=600):
         deadline=time.monotonic()+timeout
+        self.send("heartbeat")
+        last=time.monotonic()
         state=self.read()
         while time.monotonic()<deadline:
             result=select(state)
             if result:
                 return result
+            if time.monotonic()-last>=15:
+                self.send("heartbeat")
+                last=time.monotonic()
             state=self.request("board?wait="+str(state["revision"]))
         raise TimeoutError("等待留言或决定超时")

@@ -36,8 +36,38 @@ def select(cmd, allowed, history=False, query=""):
         if history and cmd.a not in ("owner", t["reviewer"], t["decider"]):
             continue
         status = validity(cmd, t, row, now)
-        if (history or status == "有效") and query.casefold() in row["body"].casefold():
+        if (history or status == "有效") and query.casefold() in (row["body"]+" "+" ".join(row.get("tags",[]))).casefold():
             yield dict(row, kind=row.get("kind", "决定"), status=status)
+
+
+def configure(cmd, data):
+    """项目级索引配置只保存公开名称和快捷筛选词，不复制任何知识正文。"""
+    from board import string
+    current = cmd.s.get("library", {})
+    require(type(data["revision"]) is int and data["revision"]==current.get("revision",0),
+            "知识库配置已变化，请刷新")
+    topics = data["topics"]
+    require(isinstance(topics,list) and len(topics)<=16, "最多十六个分类")
+    value = dict(name=string(data["name"],60), revision=data["revision"]+1,
+                 topics=list(dict.fromkeys(string(x,32) for x in topics)), by=cmd.a)
+    cmd.audit.update(reason=string(data["reason"],500), previous=current)
+    cmd.s["library"]=value
+    return value.copy()
+
+
+def organize(cmd, t, data):
+    """维护者只改检索标签，签署内容与有效期由原权限链管理。"""
+    from board import string
+    row = cmd.find(cmd.s["knowledge"], data["id"])
+    require(validity(cmd,t,row,time.time())=="有效", "知识版本已失效")
+    require(type(data["revision"]) is int and data["revision"]==row.get("index_revision",0), "标签已变化，请刷新")
+    tags = data["tags"]
+    require(isinstance(tags,list) and len(tags)<=10, "最多十个标签")
+    row["tags"] = list(dict.fromkeys(string(tag,32) for tag in tags))
+    row["index_revision"] = data["revision"]+1
+    row["indexed_by"] = cmd.a
+    cmd.audit.update(tags=row["tags"],reason=string(data["reason"],500))
+    return dict(memory=row["id"], revision=row["index_revision"])
 
 
 def change(cmd, t, op, d):

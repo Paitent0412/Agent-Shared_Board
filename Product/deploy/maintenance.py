@@ -175,6 +175,12 @@ def quarantine(cmd):
     state["paused"]=True
     state["generation"]=state.get("generation",0)+1
     state["heartbeats"]={}
+    for actor,host in state.get("hosts",{}).items():
+        state["members"][actor]["authorized"]=False
+        host["epoch"]+=1
+        host.pop("issued",None)
+        host.pop("session",None)
+        host.pop("generation",None)
     net=state.get("network",{})
     for node in net.get("nodes",{}).values():
         node.update(enabled=False,seen=0)

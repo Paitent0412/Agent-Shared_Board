@@ -14,12 +14,13 @@ import roundtable
 import knowledge
 import playback
 import review
+import portal
 
 OWNER = "owner"
 END = ("已完成", "已取消")
 STAGES = ("入库", "送达", "处理", "确认")
 FINANCE_ACTIONS = frozenset(("limit", "pause", "reserve", "start", "settle"))
-INTERNAL = dispatch.PRIVATE | {"reserve","start","settle"}
+INTERNAL = dispatch.PRIVATE | {"reserve","start","settle","host_issue"}
 
 
 def restrict_finance(state, actor):
@@ -178,7 +179,7 @@ class Board:
 
     def generation(self,project,actor):
         with self.tx() as c:
-            return self.load(c,project,actor)[0].get("generation",0)
+            return portal.generation(self.load(c,project,actor)[0],actor)
 
     @staticmethod
     def refresh(c,s,root):
@@ -199,7 +200,7 @@ class Board:
         with self.tx() as c:
             c.execute("PRAGMA query_only=ON")
             s, root = self.load(c, project, actor)
-            require(actor==OWNER or generation in (None,s.get("generation",0)), "授权已更新，请重新接入")
+            require(actor==OWNER or generation in (None,portal.generation(s,actor)), "授权已更新，请重新接入")
             allowed = {i for i,t in s["tasks"].items() if actor in t["members"] and dispatch.permitted(s,t,actor)}
             if task:
                 require(task in allowed, "无权读取该任务")
@@ -218,7 +219,7 @@ class Board:
     def snapshot(self, project, actor=OWNER, after=0, task=None, *, generation=None):
         with self.tx() as c:
             s, root = self.load(c, project, actor)
-            require(actor==OWNER or generation in (None,s.get("generation",0)), "授权已更新，请重新接入")
+            require(actor==OWNER or generation in (None,portal.generation(s,actor)), "授权已更新，请重新接入")
             self.refresh(c,s,root)
             s.pop("network",None)
             allowed = {i for i,t in s["tasks"].items() if actor in t["members"] and dispatch.permitted(s,t,actor)}
@@ -245,7 +246,7 @@ class Board:
                 except Refused:
                     f["integrity"] = "缺失或越界"
             s["cursor"] = s["cursor"].get(actor,0)
-            s["online"] = [k for k,v in s.pop("heartbeats").items() if time.time()-v < 35]
+            portal.project(s,actor)
             s["me"] = actor
             s["events"] = []
             for row in c.execute("SELECT * FROM events WHERE pid=? AND seq>? ORDER BY seq",(project,after)):
@@ -302,7 +303,7 @@ class Board:
                     else [action,data])
         with self.tx(True) as c:
             s, root = self.load(c, project, actor)
-            require(actor==OWNER or generation in (None,s.get("generation",0)), "授权已更新，请重新接入")
+            require(actor==OWNER or generation in (None,portal.generation(s,actor)), "授权已更新，请重新接入")
             if actor!=OWNER and data.get("task") in s["tasks"]:
                 require(dispatch.permitted(s,s["tasks"][data["task"]],actor),"任务数据未授权")
             prev = c.execute("SELECT * FROM receipts WHERE pid=? AND actor=? AND rid=?",
@@ -420,7 +421,7 @@ class Operation:
                 and t["lease"]>time.time(), "无有效执行权或代次已过期")
 
     def create(self, d):
-        self.owner()
+        d = portal.creation(self,d)
         key = self.key = f"T{len(self.tasks)+1:03}"
         parent = d.get("parent") or None
         deps = list(dict.fromkeys(d.get("depends",[])))
@@ -461,6 +462,7 @@ class Operation:
         if "needs" in d:
             t["needs"]=dispatch.needs(d["needs"])
             require(all(isinstance(j["write"],str) for j in jobs),"资源名必须是字符串")
+        portal.number(self.tasks,t,d)
         self.tasks[key] = t
         validate_graph(self.tasks)
         Workspace(self).configure(t,d)
@@ -688,6 +690,11 @@ class Operation:
         return row.copy()
     def run(self,op,d):
         s,a = self.s,self.a
+        if op in portal.HOST_ACTIONS:
+            return portal.manage(self,op,d)
+        if op=="configure_library":
+            require(portal.permitted(self,"knowledge"),"缺少知识整理授权")
+            return knowledge.configure(self,d)
         if op=="configure":
             self.owner()
             return dispatch.catalog(s,d)
@@ -732,6 +739,9 @@ class Operation:
             return self.finance(op,t,d)
         if op in ("post","receipt","resolve"):
             return self.message(op,t,d)
+        if op=="index_memory":
+            require(portal.permitted(self,"knowledge"),"缺少知识整理授权")
+            return knowledge.organize(self,t,d)
         if op in ("withdraw","correct","expire_memory"):
             return knowledge.change(self,t,op,d)
         require(state not in END, "任务已终止")
