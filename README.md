@@ -12,6 +12,10 @@ python -B -X utf8 Product/src/server.py --root "D:\受管项目"
 
 请把示例替换为已有的受管项目根目录。工作台仅监听本机回环地址，数据默认存放在 `%LOCALAPPDATA%\AgentBoard`。保留启动窗口，按 Ctrl+C 停止。浏览器打开的入口包含临时会话凭据，请勿分享。
 
+## 个人单机与受信局域网
+
+默认入口只启动本机工作台。需要独立安装目录、版本回退、备份恢复或节点协作时，见[部署与恢复指南](Product/deploy/README.md)。交付候选版把节点端口与本地工作台分开，限同一用户管理的受信终端。节点在中心授权后只能同步、取件、回传。实测范围为同机隔离进程，双机断网和干净目标机仍待验证，尚未对外发布。
+
 ## 操作与验证
 
 1. 在「任务工作台」新建任务，填写验收条件，按需关联父卡和前置任务。点击「需要你处理」里的类别可筛选，再点一次取消。已完成和已取消的任务收在列表底部。
@@ -138,13 +142,13 @@ result = client.send("merge", child, request_id=merge_id, draft=draft["draft"], 
 
 ## 离线验证
 
-从项目根运行离线测试。测试脚本会创建本机运行目录，浏览器回归另需 Chrome、Node.js 与 Playwright。全新检出时，依赖本机受限样本的 M07 归档测试会跳过。
+从项目根运行离线测试。节点测试需 PATH 中的 OpenSSL 3 命令行生成临时测试证书。测试脚本会创建本机运行目录，浏览器回归另需 Chrome、Node.js 与 Playwright。全新检出时，依赖本机受限样本的 M07 归档测试会跳过。
 
 如 Playwright 位于独立运行时，可在当前 PowerShell 会话把 `$env:NODE_PATH` 指向该运行时的 `node_modules`，用 `node -p "require('playwright/package.json').version"` 确认依赖可见。本轮使用 Playwright 1.62.1。
 
 ```powershell
 $run = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-Local-01'
-$dir = "Workflow/工作记录/P04/P04-T4/$run"
+$dir = "Workflow/工作记录/P05/P05-T4/$run"
 & ./Product/deploy/运行测试.ps1 -RunDirectory $dir
 node Product/tests/file_source.cjs $dir
 node Product/tests/workbench.cjs $dir

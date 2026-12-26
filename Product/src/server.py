@@ -1,6 +1,7 @@
 """仅监听回环地址。每个令牌绑定到单一项目、身份及进程会话。"""
 import argparse
 import json
+import sqlite3
 import os
 import secrets
 import sys
@@ -101,6 +102,32 @@ class Handler(BaseHTTPRequestHandler):
     do_POST = dispatch
 
 
+def open_project(board,root):
+    """还原后的项目编号沿用原编号，按恢复映射查找。"""
+    root=Path(root).resolve(strict=True)
+    key=os.path.normcase(str(root))
+    pid=digest(key)[:20]
+    with board.tx() as db:
+        rows=db.execute("SELECT pid,root FROM projects").fetchall()
+    for row in rows:
+        if os.path.normcase(row["root"])==key:
+            return row["pid"]
+    require(not any(row["pid"]==pid for row in rows),"旧项目已映射到其他目录，请检查还原清单")
+    return board.register(pid,root)
+
+
+def check_local_data(data):
+    """个人安装不读取已配置节点的项目，连已撤销节点也保留原形态。"""
+    db=Path(data).resolve()/"db/board.sqlite3"
+    if db.exists():
+        conn=sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)
+        try:
+            for state, in conn.execute("SELECT state FROM projects"):
+                require(not json.loads(state).get("network",{}).get("nodes"),"请选择独立的个人版数据目录")
+        finally:
+            conn.close()
+
+
 def main():
     p=argparse.ArgumentParser(description="本机单用户 Agent 共享留言板")
     p.add_argument("--root",type=Path,help="受管项目根目录")
@@ -122,19 +149,17 @@ def main():
         p.error("正式数据目录必须独立于 Workflow")
     if args.data.resolve().is_relative_to(Path(__file__).resolve().parents[1]):
         p.error("数据库不能放入产品源码目录")
+    if not Path(__file__).with_name("lan.py").exists():
+        check_local_data(args.data)
     board=Board(args.data)
-    pid=digest(os.path.normcase(str(root)))[:20]
-    with board.tx() as db:
-        exists=db.execute("SELECT 1 FROM projects WHERE pid=?",(pid,)).fetchone()
-    if not exists:
-        board.register(pid,root)
+    pid=open_project(board,root)
     with Service(board,pid,args.port) as service:
         url=service.url+"/#"+service.issue(OWNER,secrets.token_hex(8))
         if args.no_browser:
             print(url,flush=True)
         else:
             webbrowser.open(url)
-        print("工作台仅在本机运行。按 Ctrl+C 停止。",flush=True)
+        print("项目编号",pid,"工作台仅在本机运行。按 Ctrl+C 停止。",flush=True)
         try:
             service.serve_forever()
         except KeyboardInterrupt:

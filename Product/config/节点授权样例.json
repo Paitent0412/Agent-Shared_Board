@@ -1,0 +1,24 @@
+{
+  "action": "grant",
+  "node": "N1",
+  "actor": "terminal1",
+  "fingerprint": "替换为客户端证书的64位小写十六进制指纹",
+  "software": ["math"],
+  "compute": 3,
+  "tools": ["sum"],
+  "data": ["sample"],
+  "timeout": 90,
+  "seconds": 3600,
+  "files": [
+    {
+      "task": "T002",
+      "input": "Workflow/input.txt",
+      "sha256": "替换为已核准输入文件的64位小写十六进制摘要",
+      "output": "answer.txt",
+      "software": ["math"],
+      "compute": 2,
+      "tools": ["sum"],
+      "data": "sample"
+    }
+  ]
+}

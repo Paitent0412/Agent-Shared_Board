@@ -46,13 +46,16 @@ function compose(t,reply){
 }
 function create(){
  const choices=items=>[['','无'],...items.map(t=>[t.id,t.id+' '+t.title])]
+ const alternates=Object.keys(s.members).length>1?`<details><summary>可接手的执行者</summary>
+  ${options(Object.keys(s.members)).map(([key,label])=>`<label class="check"><input type="checkbox" name="alternates" value="${e(key)}">${e(label)}</label>`).join('')}
+  <small>所选身份将成为任务成员。节点访问文件仍须由管理员另行授权。</small></details>`:''
  dialog('新建任务',inputs('任务名称','title','例如 核对接口单位')+area('验收条件','criteria')+
  select('父任务','parent',choices(tasks().filter(t=>!ended(t)&&!['待审查','待验收'].includes(t.state))))+select('前置任务','dep',choices(tasks()))+
- inputs('预计工时（分钟）','minutes','','20','number')+
+ inputs('预计工时（分钟）','minutes','','20','number')+alternates+
  `<details><summary>绩效分组</summary>${inputs('任务类型','type','','未知')}${inputs('难度','difficulty','','未知')}${inputs('资源条件','conditions','','未知')}</details>`+
  `<details><summary>执行与复核</summary>${select('执行者','executor',options(Object.keys(s.members)))}${select('决定者','decider',options(Object.keys(s.members)))}${select('复核者','reviewer',options(Object.keys(s.members)))}<label class="check"><input type="checkbox" name="independent">必须由不同身份复核</label><small>单人模式允许自检。强制复核缺人时，任务会进入等待。</small></details>`,
  async x=>{
-   const out=await send('create',{...x,executors:[x.executor],independent:!!x.independent,depends:x.dep?[x.dep]:[],
+   const out=await send('create',{...x,executors:[...new Set([x.executor,...new FormData($('#form')).getAll('alternates')])],independent:!!x.independent,depends:x.dep?[x.dep]:[],
      jobs:[{job:'J1',minutes:Number(x.minutes),write:'默认工作区',after:[]}]})
    selected=out.task;view=0;drawer=false;filter=''
  })
@@ -714,6 +717,7 @@ function applySnapshot(data,force=false){
  const old=s
  online=true
  if(!force&&old?.revision===data.revision&&old.online.join()===data.online.join()&&
+  old.events.at(-1)?.seq===data.events.at(-1)?.seq&&Object.keys(old.members).length===Object.keys(data.members).length&&
   old.knowledge.length===data.knowledge.length&&
   !tasks().some(t=>t.meetings?.at(-1)?.phase!==data.tasks[t.id]?.meetings?.at(-1)?.phase)&&
   old.files.every((f,i)=>f.integrity===data.files[i]?.integrity)&&

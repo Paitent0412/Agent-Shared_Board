@@ -220,6 +220,7 @@ class Board:
             s, root = self.load(c, project, actor)
             require(actor==OWNER or generation in (None,s.get("generation",0)), "授权已更新，请重新接入")
             self.refresh(c,s,root)
+            s.pop("network",None)
             allowed = {i for i,t in s["tasks"].items() if actor in t["members"] and dispatch.permitted(s,t,actor)}
             if task:
                 require(task in allowed, "无权读取该任务")
@@ -412,6 +413,7 @@ class Operation:
                     adapter=m["adapter"], session=self.session, at=time.time(), version=t["version"])
 
     def active(self, t, d):
+        require(self.internal or not t.get("remote"),"节点执行权仅限受信通道")
         require(t["state"]=="执行中" and t["holder"]==self.a and type(d.get("epoch")) is int
                 and t["epoch"]==d["epoch"]
                 and (not t.get("needs") or t.get("session")==self.session)
@@ -696,6 +698,9 @@ class Operation:
         if op in ("limit","pause") and self.key is None:
             return self.finance(op,None,d)
         require(t and a in t["members"],"任务不存在或无权访问")
+        if t.get("remote") and not self.internal:
+            require(op not in ("reopen","claim","submit","file","progress","block","stage","merge"),
+                    "请由节点中心回收执行权")
         if (t.get("needs") and a!=t["holder"] and a!=OWNER and op in ("submit","checkpoint","file")):
             # 队友只写本人分工。最终冻结、交接和全局检查点仍由当代唯一持有人负责。
             require(t["state"]=="执行中" and not (s["paused"] or t["paused"]) and t["lease"]>time.time()
@@ -730,7 +735,8 @@ class Operation:
         if op in ("withdraw","correct","expire_memory"):
             return knowledge.change(self,t,op,d)
         require(state not in END, "任务已终止")
-        require(op in ("cancel","block") or not (s["paused"] or t["paused"]), "已暂停")
+        require(op in ("cancel","block") or (op=="reopen" and self.internal and a==OWNER)
+                or not (s["paused"] or t["paused"]), "已暂停")
         if op in ("claim","review","accept"):
             require(a not in t.get("notices",{}),"请先逐级确认最新变更通知")
         if op in Workspace.actions:
