@@ -11,18 +11,47 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from board import Board, OWNER, Refused, require, packed, digest
+import bindings
+from runtime import Runtime
+from connectors import Connections
 
 WEB = Path(__file__).resolve().parent/"web"
 
 
 class Service(ThreadingHTTPServer):
-    def __init__(self, board, pid, port=0):
+    def __init__(self, board, pid, port=0, *, routes=None):
         self.board = board
         self.pid = pid
+        self.runtime = Runtime(board, pid, routes, self.notify)
+        self.connections = Connections(board,pid,self.runtime) if routes is None else None
+        self.driving = set()
         self.keys = {}
         self.changed = threading.Condition()
         self.revision = 0
         super().__init__(("127.0.0.1",port), Handler)
+
+    def notify(self):
+        with self.changed:
+            self.revision+=1
+            self.changed.notify_all()
+
+    def drive(self, task):
+        # 离线演练仍可同步返回。实接不占用界面请求，以便用户按调用号取消进程。
+        x=self.board.snapshot(self.pid,task=task)["exchanges"][task]
+        if x["simulated"]:
+            return self.runtime.resume(task)
+        def run():
+            try:
+                self.runtime.resume(task)
+            finally:
+                with self.changed:
+                    self.driving.discard(task)
+                self.notify()
+        with self.changed:
+            if task not in self.driving:
+                self.driving.add(task)
+                threading.Thread(target=run,daemon=True).start()
+        return "已启动，请在调用记录查看进度"
 
     def issue(self, actor, session):
         key = secrets.token_urlsafe(32)
@@ -100,6 +129,9 @@ class Handler(BaseHTTPRequestHandler):
                         s.changed.wait(timeout=10)
                     rev=s.revision
                 state=s.board.snapshot(s.pid,actor,int(args.get("after",0)),args.get("task"),generation=generation)
+                if actor == OWNER:
+                    s.runtime.decorate(state)
+                    state["connections"]=s.connections.public() if s.connections else []
                 return self.send(dict(state,revision=rev))
             require(self.command=="POST","接口不存在")
             size=int(self.headers.get("Content-Length","0"))
@@ -114,6 +146,35 @@ class Handler(BaseHTTPRequestHandler):
             if route.path=="/api/entry":
                 require(actor==OWNER,"仅负责人可签发入口")
                 result=s.host_entry(session,body)
+            elif route.path=="/api/runtime":
+                require(actor==OWNER,"仅负责人可管理运行配置与派发")
+                action, data, rid = body["action"], body["data"], body["rid"]
+                require(isinstance(rid,str) and rid.strip(), "缺少请求编号")
+                if action=="add_route":
+                    require(s.connections,"当前宿主不允许配置")
+                    try:
+                        result=s.connections.add(data)
+                    except Refused:
+                        raise
+                    except (ValueError,OSError):
+                        raise Refused("未找到获准程序或无法保存配置，请核对宿主路径") from None
+                elif action=="cancel_call":
+                    result=s.runtime.cancel(data["task"],data["id"])
+                elif action=="account":
+                    require(set(data)=={"task","id","actual","evidence","outcome"} and
+                            data["task"] in s.board.snapshot(s.pid)["exchanges"],"请核对原始双身份回执")
+                    with s.changed:
+                        require(data["task"] not in s.driving,"请求仍在处理，请先等待或取消")
+                    result=s.board.apply(s.pid,actor,"reconcile",data,rid,session=session,internal=True)
+                elif action in bindings.ACTIONS:
+                    result=s.runtime.configure(action,data,rid,session)
+                else:
+                    require(action in ("exchange_create","continue"), "未知运行操作")
+                    if action=="exchange_create":
+                        result=s.runtime.begin(data,rid,session)
+                    else:
+                        result=dict(task=data["task"])
+                    result["status"]=s.drive(result["task"])
             else:
                 require(route.path=="/api/cmd","接口不存在")
                 result=s.board.apply(s.pid,actor,body["action"],body.get("data",{}),

@@ -298,3 +298,26 @@ form .editor{min-height:40vh;font-family:Consolas,"Microsoft Yahei",monospace}
  .summary-band div:nth-child(3){border:0;padding:0}
  .milestone{padding:12px}
 }
+
+.run-panel{border:1px solid var(--line);padding:18px 20px;margin:18px 0 28px;border-radius:12px}
+.run-panel>.actions,.binding>.row{margin-top:12px}
+.run-row{margin-top:16px;padding-top:14px;border-top:1px solid var(--line)}
+.run-row summary{cursor:pointer;margin-top:6px}
+.run-row p,.binding,.run-panel .badge{overflow-wrap:anywhere;white-space:normal}
+.binding{border-top:1px solid var(--line);margin-top:auto}
+.binding p{margin:8px 0}
+.run-fields{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.run-fields input{min-width:0;width:100%}
+dialog:has(.run-fields){width:min(550px,95vw)}
+.run-panel .badge{max-width:100%}
+.person[hidden]{display:none}
+.member-head{gap:12px}
+.member-search{position:relative;flex:0 1 248px;max-width:100%;min-width:0}
+.member-search svg{position:absolute;left:11px;top:50%;transform:translateY(-50%);width:16px;fill:none;stroke:var(--green);stroke-width:1.8}
+.member-search input{padding:7px 10px 7px 34px;width:100%}
+@media(max-width:530px){.member-search{flex:1 1 175px}.member-head small.push{margin-left:0}}
+dialog:has(.delivery){width:min(670px,95vw)}
+.delivery{overflow-wrap:anywhere}
+.delivery-text{background:var(--wash);padding:14px;white-space:pre-wrap;border-radius:8px}
+.delivery details{margin:14px 0}
+.person button.link.red{color:var(--red)}

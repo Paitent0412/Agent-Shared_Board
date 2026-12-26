@@ -25,6 +25,9 @@ class Work:
     tools: tuple
     data: tuple
     inputs: tuple = ()
+    project: str | None = None
+    driver: str | None = None
+    adapter_version: str | None = None
 
 
 @dataclass(frozen=True)
@@ -33,6 +36,7 @@ class Answer:
     actual: int | None
     usage: dict
     execution_session: str | None = None
+    metadata: dict | None = None
 
 
 class Runner:

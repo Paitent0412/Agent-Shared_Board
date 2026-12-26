@@ -6,7 +6,7 @@ import dispatch
 import review
 from integration import require
 
-HOST_ACTIONS = {"host_save", "host_issue", "host_revoke"}
+HOST_ACTIONS = {"host_save", "host_issue", "host_revoke", "member_delete"}
 RIGHTS = {"create", "knowledge"}
 
 
@@ -16,7 +16,7 @@ def generation(state, actor):
     return (base, host["epoch"]) if host else base
 
 
-def manage(cmd, action, data):
+def manage(cmd, action, data, *, binding=False):
     from board import check_member, member, string
     cmd.owner()
     s = cmd.s
@@ -26,6 +26,24 @@ def manage(cmd, action, data):
             actor.casefold() not in {"owner","constructor","prototype","tostring","valueof"},
             "请使用英文开头的身份编号，不可使用保留名称")
     old = hosts.get(actor)
+    require(not s["members"].get(actor, {}).get("deleted"), "身份已删除，历史编号不可复用")
+    if action == "member_delete":
+        require(old and old["epoch"] == data.get("epoch"), "仅能删除当前版本的本机登记成员")
+        require(not any(c["actor"] == actor and c["status"] in dispatch.OPEN for c in s["calls"]),
+                "该成员有未结调用，请先核账")
+        require(not any(t["state"] not in ("已完成","已取消") and
+                        actor in (t["holder"],t["reviewer"],t["decider"],*t["executors"])
+                        for t in cmd.tasks.values()), "该成员仍有未结束任务，请先交接或结束任务")
+        require(not any(m.get("assignee")==actor and not m["resolved"] and
+                        cmd.tasks[m["task"]]["state"]!="已取消" for m in s["messages"]),
+                "请先解决交给该成员的问题")
+        s["members"][actor].update(deleted=True,authorized=False,available=False,grant="已删除")
+        s.get("bindings",{}).pop(actor,None)
+        s["heartbeats"].pop(actor,None)
+        hosts.pop(actor)
+        cmd.audit.update(private="owner",target=actor)
+        return dict(actor=actor,deleted=True)
+    require(binding or actor not in s.get("bindings", {}), "请从运行配置管理该身份，不能签发第二入口")
     if action == "host_save":
         require((old is None and actor not in s["members"] and data.get("epoch") is None)
                 or (old and data.get("epoch") == old["epoch"]), "身份已占用或登记已变化")

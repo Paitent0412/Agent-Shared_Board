@@ -15,12 +15,14 @@ import knowledge
 import playback
 import review
 import portal
+import bindings
+import exchange
 
 OWNER = "owner"
 END = ("已完成", "已取消")
 STAGES = ("入库", "送达", "处理", "确认")
 FINANCE_ACTIONS = frozenset(("limit", "pause", "reserve", "start", "settle"))
-INTERNAL = dispatch.PRIVATE | {"reserve","start","settle","host_issue"}
+INTERNAL = dispatch.PRIVATE | {"reserve","start","settle","host_issue"} | bindings.ACTIONS | exchange.ACTIONS
 
 
 def restrict_finance(state, actor):
@@ -179,7 +181,9 @@ class Board:
 
     def generation(self,project,actor):
         with self.tx() as c:
-            return portal.generation(self.load(c,project,actor)[0],actor)
+            state = self.load(c,project,actor)[0]
+            require(actor not in state.get("bindings",{}), "运行绑定不签发客户端入口")
+            return portal.generation(state,actor)
 
     @staticmethod
     def refresh(c,s,root):
@@ -247,6 +251,7 @@ class Board:
                     f["integrity"] = "缺失或越界"
             s["cursor"] = s["cursor"].get(actor,0)
             portal.project(s,actor)
+            bindings.project(s,actor,allowed)
             s["me"] = actor
             s["events"] = []
             for row in c.execute("SELECT * FROM events WHERE pid=? AND seq>? ORDER BY seq",(project,after)):
@@ -317,7 +322,7 @@ class Board:
                 result = {}
             else:
                 cmd = Operation(s,root,actor,session,internal)
-                if action in ("allocate","dispatch","create","reopen"):
+                if action in ("allocate","dispatch","create","reopen","exchange_take"):
                     cmd.peer_calls=[call for row in c.execute("SELECT state FROM projects WHERE pid<>?",(project,))
                                     for call in json.loads(row["state"])["calls"] if call.get("group")]
                 before = playback.frames(cmd)
@@ -434,7 +439,8 @@ class Operation:
         require(people, "至少指定一名执行者")
         decider, reviewer = d.get("decider",OWNER), d.get("reviewer",OWNER)
         members = sorted({*people,OWNER,decider,reviewer,*d.get("watchers",[])})
-        require(all(k in self.s["members"] for k in members), "存在未登记身份")
+        require(all(k in self.s["members"] and not self.s["members"][k].get("deleted")
+                    for k in members), "存在未登记或已删除身份")
         independent = bool(d.get("independent",False))
         jobs = d.get("jobs") or [dict(job="J1",write="文稿",minutes=20,after=[])]
         seen = set()
@@ -544,6 +550,10 @@ class Operation:
         children = [x for x in self.tasks.values() if x["parent"]==t["id"]]
         require(all(x["state"]=="已完成" for x in children),"必需子任务尚未验收")
         refs = []
+        if "exchange_digest" in t:
+            proof = digest(exchange.material(self.s,t))
+            require(proof==t["exchange_digest"], "双身份冻结证据已变化")
+            refs.append(proof)
         for child in children:
             require(self.freeze(child)==child["frozen"],"子任务版本已变化")
             refs.append(child["frozen"])
@@ -568,7 +578,7 @@ class Operation:
         box, a = self.s["messages"], self.a
         if op=="post":
             to = d["to"]
-            require(to in t["members"], "收件人未授权")
+            require(to in t["members"] and not self.s["members"][to].get("deleted"), "收件人未授权")
             parent = d.get("reply")
             seq = len(box)+1
             thread = seq
@@ -690,6 +700,10 @@ class Operation:
         return row.copy()
     def run(self,op,d):
         s,a = self.s,self.a
+        if op in bindings.ACTIONS:
+            return bindings.manage(self,op,d)
+        if op in exchange.ACTIONS:
+            return exchange.run(self,op,d)
         if op in portal.HOST_ACTIONS:
             return portal.manage(self,op,d)
         if op=="configure_library":
@@ -799,6 +813,7 @@ class Operation:
             t.update(state="已取消",epoch=t["epoch"]+1,holder=None,lease=0,reason=string(d["reason"]))
         elif op=="reopen":
             self.owner()
+            require(self.key not in s.get("exchanges",{}),"双身份退回后请使用修改并重交")
             require(not t.get("needs") or state!="执行中","请通过接力撤销执行权")
             require(state in ("退回","已阻塞","等待处理","执行中"),"当前状态不可重排")
             self.audit["reason"]=string(d["reason"])
@@ -824,12 +839,20 @@ class Operation:
                     batch=[c for c in batch if c["status"]!="拒绝"]
                 require(all(dispatch.successful(c) for c in batch),"分工结果不完整，禁止提交")
                 t["submission"]=string(d["body"])
+                if self.key in s.get("exchanges",{}):
+                    require(self.internal, "双身份成果须由原执行回执交付")
+                    t["exchange_digest"]=digest(exchange.material(s,t))
                 t["frozen"]=self.freeze(t)
                 t.update(state="待审查",lease=0,holder=None,progress="已冻结")
                 self.audit["frozen"]=t["frozen"]
         elif op in ("review","accept","return"):
             require(state in ("待审查","待验收") and t["frozen"]==d.get("frozen"),"未冻结或版本不符")
             sig = self.signer(t,"reviewer")
+            if self.key in s.get("exchanges",{}):
+                require(t.get("exchange_digest"), "历史演练缺少完整证据，请重新派发")
+                if op=="accept":
+                    require(sig["kind"]=="人" and not self.internal and "trace" not in d,
+                            "双身份成果必须由人最终验收")
             def contributors(item):
                 return item["contributors"]+[v for child in self.tasks.values()
                     if child["parent"]==item["id"] for v in contributors(child)]

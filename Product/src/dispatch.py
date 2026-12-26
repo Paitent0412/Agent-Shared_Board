@@ -84,8 +84,9 @@ def catalog(state, data):
             cfg[kind][text(key)] = entry
     old=state.get("catalog",{}).get("actors",{})
     for who,binding in data["actors"].items():
+        require(who not in state.get("hosts", {}), "受信宿主身份不能由调度档案接管")
         person=state["members"].get(who)
-        require(person and person["kind"]=="Agent", "执行身份未注册")
+        require(person and person["kind"]=="Agent" and not person.get("deleted"), "执行身份未注册")
         role,model=binding["role"],binding["model"]
         require(role in cfg["roles"] and model in cfg["models"], "岗位或型号未登记")
         if who in old:
@@ -243,6 +244,9 @@ class Scheduler:
 
     def check_group(self,group,amount,skip=None,count=1,slots=None):
         policy=self.cfg["groups"][group]
+        self.check_capacity(group,policy,amount,skip,count,slots)
+
+    def check_capacity(self,group,policy,amount,skip=None,count=1,slots=None):
         rows=[r for r in self.calls+self.peers if r is not skip and r.get("group")==group]
         require(not any(r["status"]=="待核账" for r in rows), "共享额度待核账")
         require(sum(r["status"] in (*OPEN,"已结算") for r in rows)+count<=policy["max_calls"], "调用次数已耗尽")
@@ -668,6 +672,10 @@ class Scheduler:
         if action=="reconcile" and not t.get("needs"):
             self.op.owner()
             row=self.op.find(self.calls,d["id"])
+            require(row["task"]==t["id"],"请核对调用所属任务")
+            if t["id"] in self.s.get("exchanges",{}):
+                require(set(d)=={"task","id","actual","evidence","outcome"},
+                        "双身份核账只能确认原回执")
             reconcile(row,d)
             if row.get("requires_session") and row.get("output"):
                 require(row.get("execution_session"),"须核对模型回执中的执行会话")

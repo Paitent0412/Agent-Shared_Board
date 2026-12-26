@@ -1,0 +1,12 @@
+{
+  "simulated": true,
+  "agents": [
+    {"actor": "caseA", "route": "demo-CLI", "model": "offline", "seconds": 28800, "scope": ["input", "thread"]},
+    {"actor": "caseB", "route": "demo-API", "model": "offline", "seconds": 28800, "scope": ["input", "thread"]}
+  ],
+  "exchange": {
+    "title": "合成出库单核对", "a": "caseA", "b": "caseB",
+    "inputA": "3 箱，另有 2 件散件", "inputB": "每箱 8 件，规则 v1",
+    "budget": 0, "rounds": 3, "seconds": 600
+  }
+}

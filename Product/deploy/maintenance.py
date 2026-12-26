@@ -19,7 +19,7 @@ import dispatch
 import playback
 from nodes import safe_path
 
-VERSION="1.0-rc3"
+VERSION="0.2-dev2"
 MODES=("personal","lan")
 
 

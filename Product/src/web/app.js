@@ -31,7 +31,7 @@ const empty=(title,sub='',extra='')=>`<div class="empty">${icon(4)}<h2>${title}<
 const inputs=(label,k,placeholder='',value='',type='text')=>`<label>${label}<input required name="${k}" type="${type}" placeholder="${e(placeholder)}" value="${e(value)}"></label>`
 const area=(label,key='body')=>`<label>${label}<textarea name="${key}" required maxlength="4000"></textarea></label>`
 const select=(label,key,items)=>`<label>${label}<select name="${key}">${items.map(([k,v])=>`<option value="${e(k)}">${e(v)}</option>`).join('')}</select></label>`
-const options=ids=>[...ids].sort((a,b)=>Number(b===s.me)-Number(a===s.me)).map(id=>[id,id==='owner'?(s.me==='owner'?'我 · 项目负责人':'项目负责人'):id])
+const options=ids=>[...ids].filter(id=>!s.members[id]?.deleted).sort((a,b)=>Number(b===s.me)-Number(a===s.me)).map(id=>[id,id==='owner'?(s.me==='owner'?'我 · 项目负责人':'项目负责人'):id])
 function dialog(title,html,save){
  $('#form').innerHTML=`<h2>${e(title)}</h2>${html}<p class="bad" id="problem"></p><div class="actions">${btn('取消','close')}<button class="primary">确认</button></div>`
  $('#form').onsubmit=async ev=>{
@@ -245,7 +245,7 @@ function actions(t){
     controls.push('return')
    }
    if(owner()&&t.needs&&st==='执行中')more.push('handoff')
-   else if(owner()&&['退回','已阻塞','等待处理','执行中'].includes(st))
+   else if(owner()&&!s.exchanges?.[t.id]&&['退回','已阻塞','等待处理','执行中'].includes(st))
     (st==='执行中'?more:controls).push('reopen')
    more.push('propose')
   }else note=owner()?'派发已暂停':'当前不可推进任务'
@@ -254,7 +254,9 @@ function actions(t){
   if(owner())more.push('cancel')
  }
  if(!controls.length&&more.length&&more[0]==='progress')controls.push(more.shift())
+ const retry=owner()&&s.exchanges?.[t.id]&&st==='退回'&&!paused(t)
  return `${note?`<p class="amber">◇ ${e(note)}</p>`:''}<div class="actions">
+ ${retry?btn('修改并重交','retryExchange',t.id,'primary'):''}
  ${controls.map((v,i)=>btn(ops[v],v,'',i?'':'primary')).join('')}
  ${more.length?`<details class="more"><summary>更多</summary><div>${more.map(v=>btn(ops[v],v,'',v==='cancel'?'red':'')).join('')}</div></details>`:''}</div>`
 }
@@ -269,6 +271,7 @@ function evidence(t){
  <small class="${review.ok?'':'red'}">${e(review.text)}</small>
  <details><summary>复核依据与签署记录</summary><p>${e(t.basis)}</p>${t.frozen?`<code>${e(t.frozen)}</code>`:''}
  ${t.signatures.map(x=>`<p>v${x.version} · ${e(x.id)} · ${e(ops[x.action])} · ${stamp(x.at)}<br>${e(x.reason)}</p>`).join('')}</details></section>
+ ${exchangeEvidence(t)}
  ${dispatchEvidence(t)}
  ${integrationEvidence(t)}
  <section><h2>成果文件 <small>${files.length}</small></h2>${files.map(f=>`<div class="entry"><b>${e(f.path)} · v${f.version}</b>
@@ -372,7 +375,7 @@ function board(){
   (!filters.open||unresolved(m))&&(!filters.window||m.at>=end-60*Number(filters.window)))
  if(!items.some(m=>m.id===focused))focused=items.findLast(unresolved)?.id??items.at(-1)?.id
  const choose=(key,label,choices)=>dropdown(key,label,[['',label+' · 全部'],...choices],filters[key])
- const members=Object.entries(s.members).sort(([a],[b])=>Number(b==='owner')-Number(a==='owner'))
+ const members=Object.entries(s.members).filter(([id,m])=>!m.deleted||items.some(x=>x.sender===id||x.to===id)).sort(([a],[b])=>Number(b==='owner')-Number(a==='owner'))
  chart={items,end,lanes:new Map(members.map(([id],i)=>[id,i])),canvas:items.length>500}
  return `<div class="bar filters"><h1>留言板</h1>
  ${choose('actor','身份',members.map(([k])=>[k,k]))}
@@ -660,6 +663,8 @@ const recordOps={convene:'召集圆桌',opinion:'独立提交',challenge:'公开
 Object.assign(ops,recordOps)
 
 function render(keep=false){
+ const cursor=keep&&document.activeElement?.id==='memberSearch'?
+   [document.activeElement.selectionStart,document.activeElement.selectionEnd]:null
  const q=queues(),app=$('#app'),y=window.scrollY,positions=new Map()
  const active=document.activeElement
  const regions='.list,.detail,.evidence,#feed,#axis,.live'
@@ -674,6 +679,10 @@ function render(keep=false){
  <button data-op="menu" class="mobile" aria-expanded="${menu}">${nav[view]||pagesTitle[view]} ▾</button></header>
  <main>${pages[view]()}</main>`
  syncStatus()
+ if(view===5){
+  filterMembers()
+  if(cursor){$('#memberSearch').focus({preventScroll:true});$('#memberSearch').setSelectionRange(...cursor)}
+ }
  placeEvidence()
  for(const el of app.querySelectorAll('details'))if(opened.includes(el.querySelector('summary').textContent))el.open=true
  if(view===1)initBoard()
@@ -759,6 +768,7 @@ function applySnapshot(data,force=false){
  animate(old)
 }
 document.addEventListener('input',ev=>{
+ if(ev.target.id==='memberSearch'){memberQuery=ev.target.value;filterMembers()}
  if(ev.target.id==='term'){
   term=ev.target.value
   $('#matches').innerHTML=memoryRows(s.knowledge.filter(k=>k.task===recordTask&&matchesMemory(k)))
@@ -847,8 +857,20 @@ async function connect(){
 
 const pagesTitle={5:'当前在线',6:'阶段总览'}
 const splitNames=value=>value.split(/[,，\n]/).map(x=>x.trim()).filter(Boolean)
+let memberQuery=''
+function filterMembers(){
+ const query=memberQuery.trim().toLowerCase()
+ let found=0
+ for(const card of document.querySelectorAll('.people .person')){
+  const m=s.members[card.dataset.member]
+  card.hidden=![card.dataset.member,m.kind,m.adapter,m.model,m.binding?.spec.name,card.dataset.member==='owner'?'项目负责人':'']
+    .some(v=>String(v||'').toLowerCase().includes(query))
+  if(!card.hidden)found++
+ }
+ $('#memberCount').textContent=query?(found?'找到 '+found+' 名成员':'未找到匹配成员'):''
+}
 function presence(){
- const ids=Object.keys(s.members).sort((a,b)=>Number(s.online.includes(b))-Number(s.online.includes(a)))
+ const ids=Object.keys(s.members).filter(id=>!s.members[id].deleted).sort((a,b)=>Number(s.online.includes(b))-Number(s.online.includes(a)))
  const active=ids.filter(id=>s.members[id].active)
  const agents=ids.filter(id=>s.members[id].kind==='Agent')
  const busy=tasks().filter(t=>t.holder&&t.state==='执行中'&&t.lease>Date.now()/1000)
@@ -859,21 +881,27 @@ function presence(){
  <div><small>在线 Agent</small><strong>${agents.filter(i=>s.online.includes(i)).length} <small>/ ${agents.length}</small></strong></div>
  <div><small>可见执行任务</small><strong>${busy.length}</strong></div>
  <div><small>已停用或到期</small><strong>${ids.length-active.length}</strong></div></div>
- <div class="row"><h2>项目成员</h2><small class="push">最近 35 秒内有心跳即在线 · 在线不代表模型在运行</small></div>
+ ${owner()?runtimePanel():''}
+ <div class="row member-head"><h2>项目成员</h2>
+ <label class="member-search"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+ <input type="search" id="memberSearch" aria-label="搜索项目成员" placeholder="搜索身份、模型或接入方式" value="${e(memberQuery)}"></label>
+ <small id="memberCount" role="status"></small><small class="push">最近 35 秒内有心跳即在线 · 在线不代表模型在运行</small></div>
  ${s.instruction?`<blockquote><b>维护委托</b><p>${e(s.instruction)}</p><small>${rightsText(s.maintenance)}</small></blockquote>`:''}
  <div class="people">${ids.map(id=>{
   const m=s.members[id],here=s.online.includes(id),h=m.host
   const work=busy.filter(t=>t.holder===id)
-  const state=!m.authorized?'已撤销':!m.active?'到期或不可用':here?'在线':h&&!h.issued?'待签发':'离线'
-  return `<article class="person"><div class="row"><div class="avatar">${e(id.slice(0,1).toUpperCase())}</div>
+  const state=!m.authorized?'已撤销':!m.active?'到期或不可用':here?'在线':m.binding?'宿主驱动':h&&!h.issued?'待签发':'离线'
+  return `<article class="person" data-member="${e(id)}"><div class="row"><div class="avatar">${e(id.slice(0,1).toUpperCase())}</div>
   <div><b>${e(id)}${s.me===id?' · 我':''}</b><br><small>${id==='owner'?'项目负责人':e(m.kind)}</small></div>
   <span class="push badge ${here?'green':!m.active?'red':'neutral'}">${here?'●':'○'} ${state}</span></div>
   <p>${m.kind==='Agent'?e(m.model)+'　·　'+e(m.adapter):'本机工作台'}</p>
   <small>${m.seen?'最后心跳 '+stamp(m.seen):here?'心跳有效':'未收到有效心跳'}${m.until?'　·　授权至 '+stamp(m.until):''}</small>
   <div class="worklinks">${work.map(t=>btn((t.code||t.id)+' '+t.title,'pick',t.id,'link')).join('')||'<small>暂无可见执行任务</small>'}</div>
-  ${h?`<small>${rightsText(h.rights)}</small><div class="actions">
+  ${m.binding?bindingCard(id,m):h?`<small>${rightsText(h.rights)}</small><div class="actions">
+   ${!h.rights.length&&s.routes.some(r=>r.kind===m.adapter&&r.models.includes(m.model))?btn('交接运行','bindAgent',id):''}
    ${m.active?btn(h.issued?'重新签发':'签发入口','issueHost',id,'primary'):''}
-   ${btn('编辑授权','registerHost',id)}${m.authorized?btn('撤销','revokeHost',id,'link red'):''}</div>`:''}</article>`
+   ${btn('编辑授权','registerHost',id)}${m.authorized?btn('撤销','revokeHost',id,'link red'):''}
+   ${btn('删除','deleteMember',id,'link red')}</div>`:''}</article>`
  }).join('')}</div>
  ${owner()?'<p class="muted">入口只在当前本机服务有效。登记身份不会自动启动模型或产生调用费用。</p>':''}</section>`
 }
@@ -975,6 +1003,20 @@ function resolveText(id){
   x=>send('choose',{...x,task:t.id,resource:name,conflict:c.id,base:headOf(r)}))
 }
 const extraActions={
+ addRoute,accountCall,
+ cancelCall:id=>{
+  const c=s.calls.find(x=>x.id===id)
+  dialog('取消本次 CLI 进程','<p>只停止该调用启动的进程。远端执行情况未知时仍须核账。</p>',()=>runCommand('cancel_call',{task:c.task,id}))
+ },
+ retryExchange:id=>newExchange(id),
+ openDelivery:id=>openDelivery(id),
+ deleteMember:id=>{
+  const epoch=s.members[id].host.epoch
+  dialog('删除成员 · '+id,'<p>将从项目成员列表移除，关闭该身份的全部入口并清除运行绑定。历史留言、成果和签署记录保留，编号不能复用。</p>',
+   ()=>send('member_delete',{actor:id,epoch}))
+  $('#form .primary').textContent='确认删除'
+ },
+ bindAgent,probeAgent,disableAgent,newExchange,continueExchange,
  registerHost,issueHost,editText,mergeText,resolveText,
  revokeHost:id=>{
   const epoch=s.members[id].host.epoch
@@ -1002,3 +1044,182 @@ const extraActions={
  }
 }
 connect()
+
+const runCommand=(action,data,rid=crypto.randomUUID())=>api('runtime',{action,data,rid})
+const scopeNames={input:'本人输入',thread:'定向线程',decision:'当前决定'}
+function runtimePanel(){
+ const total=Object.values(s.members).filter(m=>m.binding?.ready).length
+ return `<section class="run-panel"><div class="row">
+ <h2>Agent 配置</h2><small>${total} 个可接单</small>
+ <div class="push actions">${s.connections?.length?btn('配置接入','addRoute'):''}${btn('＋ 添加 Agent','bindAgent','','primary')}${btn('双身份派发','newExchange')}</div></div>
+ <small>宿主提供 ${s.routes.length} 条候选路径 · 发现路径不会创建身份。连接检查在本地进行，不发起付费探测。</small>
+ <div class="actions">${s.routes.map(r=>`<span class="badge neutral">${e(r.name)} · ${e(r.kind)} · ${r.simulated?'离线模拟':'已发现'} · ${e(r.level)}</span>`).join('')}</div>
+ ${Object.entries(s.exchanges).reverse().map(([id,x])=>{
+ const t=s.tasks[id],last=s.calls.find(c=>c.id===x.pending)
+ const state=t.paused||s.paused?'已暂停':t.state!=='执行中'?t.state:last?.status==='待核账'?'待核账':x.status
+ return `<article class="run-row"><div class="row">${btn(id+' · '+t.title,'pick',id,'link')}
+ <span class="badge ${x.simulated?'amber':'blue'}">${x.simulated?'离线模拟':'真实接入'}</span>
+ <b>${e(x.a)} → ${e(x.b)} → ${e(x.a)}</b><span class="push">${e(state)}</span>
+ ${t.frozen?btn('打开成果','openDelivery',id):''}
+ ${last?.status==='已发送'&&last.adapter==='CLI'?btn('取消进程','cancelCall',last.id,'link red'):''}
+ ${last&&['已发送','待核账'].includes(last.status)?btn('核账','accountCall',last.id):t.state==='执行中'&&x.step<x.rounds?btn('继续','continueExchange',id):''}</div>
+ <details><summary>线程 ${x.thread?'#'+x.thread:'待建立'} · ${x.step}/${x.rounds} 步 · ${x.calls.length} 次调用</summary>
+ ${s.calls.filter(c=>c.task===id).map(c=>`<p>${e(c.actor)} · ${e(c.adapter)} / ${e(c.driver)} · ${e(c.status)} · ${money(c.actual)}<br>
+ <small>${e(c.id)}　收 ${c.incoming||'—'}　发 ${c.outgoing||'—'} · ${e(c.cost_basis||c.evidence)}</small><br>${e(c.output||c.reason)}</p>`).join('')}
+ </details></article>`
+ }).join('')}</section>`
+}
+function bindingCard(id,m){
+ const b=m.binding,r=b.spec
+ const last=s.calls.findLast(c=>c.actor===id&&c.route===r.name&&c.model===m.model&&c.received)
+ const verified=last?.status==='已结算'&&last.output
+ const state=!m.active?'未启用':b.busy?'执行中':b.ready?'可接单':b.available?'已检查':'已登记'
+ return `<div class="binding"><div class="row"><span class="badge ${b.ready?'green':'neutral'}">${state}</span>
+ <small>${r.simulated?'离线模拟':!b.available?'未验证':verified?'上次调用成功':'本机配置已检查，待实调'} · ${e(r.level)} ${r.level==='L0'?'人工查询':''}</small></div>
+ <p>${e(r.name)} · v${e(r.version)} · ${e(r.destination)}<br>凭据引用 ${e(r.credential)} · ${e(r.group)} 组 / ${r.policy.slots} 槽</p>
+ <small>${b.scope.map(v=>scopeNames[v]).join(' · ')}<br>${b.available?'连接证明至 '+stamp(b.proof.expires):e(b.proof?'请重新检查连接':b.diagnostic||'尚未检查连接')}</small>
+ <div class="actions">${m.active?btn('检查连接','probeAgent',id,'primary'):''}${btn('编辑配置','bindAgent',id)}${m.authorized?btn('停用','disableAgent',id,'link red'):''}${btn('删除','deleteMember',id,'link red')}</div></div>`
+}
+function bindAgent(id){
+ const m=s.members[id],b=m?.binding,epoch=m?.host?.epoch
+ const routes=s.routes.filter(r=>!m||r.kind===m.adapter&&r.models.includes(m.model))
+ if(!routes.length)throw Error('没有匹配型号及接入方式的宿主档案，请核对宿主或新建身份')
+ const rid=crypto.randomUUID()
+ dialog(id?'编辑运行配置 · '+id:'添加 Agent',`<label>稳定身份编号<input name="actor" required maxlength="64" ${id?'readonly':''} value="${e(id)}" placeholder="例如 picker-A"></label>`+
+ select('受信路径','route',routes.map(r=>[r.name,r.name+' · '+r.kind+(r.simulated?' · 离线模拟':'')]))+
+ '<div id="routeInfo"></div><b>允许读取</b>'+
+ Object.entries(scopeNames).map(([k,v])=>`<label class="check"><input type="checkbox" name="${k}" ${(b?.scope||['input','thread']).includes(k)?'checked':''}>${v}</label>`).join('')+
+ '<label>自保存起有效（小时）<input type="number" name="hours" required min="1" max="8760" value="8"></label>'+
+ (id?'<small>保存将使旧入口和连接证明失效。换型号或接入方式请先停用旧身份，再另建身份。</small>':'')+
+ (m&&!b?'<label class="check"><input type="checkbox" name="transfer" required>关闭原宿主入口并交接给运行配置</label>':''),async x=>{
+ const r=routes.find(v=>v.name===x.route)
+ await runCommand('bind_agent',{actor:x.actor,epoch,route:r.name,revision:r.revision,model:x.model,seconds:+x.hours*3600,
+ scope:Object.keys(scopeNames).filter(k=>x[k]),transfer:!!x.transfer,external:!!x.external,paid:!!x.paid},rid)
+ notice('配置已保存，请检查连接')
+ })
+ const choice=$('#form [name=route]')
+ if(b&&routes.some(r=>r.name===b.spec.name))choice.value=b.spec.name
+ choice.onchange=()=>{
+  const r=routes.find(v=>v.name===choice.value)
+  $('#routeInfo').innerHTML=select('模型','model',(m?[m.model]:r.models).map(k=>[k,k]))+
+  `<p>凭据引用 ${e(r.credential)} · 目的地 ${e(r.destination)}<br>共享组 ${e(r.group)} / ${r.policy.slots} 槽 · 单次上限 ${money(r.bound)}</p>`+
+  (r.profile?`<p>${e(r.profile.protocol)} · v${e(r.version)} · ${r.profile.timeout} 秒<br>${e(r.profile.target)}<br>${e(r.profile.billing)}</p>`:'')+
+  (r.simulated?'':'<label class="check"><input type="checkbox" name="external" required>允许向上述目的地发送所选内容</label>')+
+  (r.bound?'<label class="check"><input type="checkbox" name="paid" required>批准该单次费用上限</label>':'')
+ }
+ choice.onchange()
+}
+async function probeAgent(id){
+ const result=await runCommand('check_agent',{actor:id,epoch:s.members[id].host.epoch})
+ notice(result.diagnostic)
+ await refresh(true)
+}
+function disableAgent(id){
+ const epoch=s.members[id].host.epoch
+ dialog('停用 · '+id,'<p>停止后续执行，保留原任务与调用。已发送的请求仍须核账。</p>',
+ ()=>runCommand('disable_agent',{actor:id,epoch}))
+}
+async function continueExchange(task){
+ notice((await runCommand('continue',{task})).status)
+ await refresh(true)
+}
+function newExchange(retry){
+ const previous=retry&&s.exchanges[retry],task=s.tasks[retry]
+ const ids=previous?[previous.a,previous.b]:Object.keys(s.members).filter(id=>s.members[id].binding?.ready)
+ if(ids.length<2)throw Error('请先添加并检查两个可接单的身份，授权本人输入与定向线程')
+ const items=ids.map(id=>[id,id+' · '+s.members[id].binding.spec.name])
+ const rid=crypto.randomUUID()
+ dialog(previous?'修改并重交 · '+retry:'双身份派发',(previous?`<p class="amber">退回原因 · ${e(task.reason)}。重新调用计入原任务总预算。</p>`:'')+`<small>一次启动，按提问、答复、交付顺序自动处理。双方只收到自己的输入、定向留言及获准的决定。</small>`+
+ inputs('任务名称','title','','合成出库单核对')+
+ select('A · 提问并交付','a',items)+area('仅 A 可读的输入','inputA')+
+ select('B · 答复 A','b',[...items.slice(1),items[0]])+area('仅 B 可读的输入','inputB')+
+ '<div class="run-fields"><label>预算（微元）<input name="budget" type="number" min="0" required value="0"></label><label>最多步数<input name="rounds" type="number" min="1" max="3" value="3" required></label><label>截止（分钟）<input name="minutes" type="number" min="1" max="1440" value="10" required></label></div><p id="dispatchInfo"></p>',async x=>{
+ const {a,b}=x,simulated=s.members[a].binding.spec.simulated
+ const result=await runCommand('exchange_create',{a,b,title:x.title,inputA:x.inputA,inputB:x.inputB,simulated,
+ retry:retry||undefined,frozen:task?.frozen,epoch:task?.epoch,
+ epochs:{[a]:s.members[a].host.epoch,[b]:s.members[b].host.epoch},budget:+x.budget,rounds:+x.rounds,seconds:+x.minutes*60},rid)
+ notice(result.status)
+ })
+ const form=$('#form').elements
+ form.inputA.value='3 箱，另有 2 件散件'
+ form.inputB.value='每箱 8 件，规则 v1'
+ if(previous){
+  form.title.value=task.title; form.title.readOnly=true
+  form.budget.value=task.cap;form.budget.readOnly=true
+  form.a.options.length=1;form.b.options.length=1
+  form.inputA.value=previous.inputs[previous.a];form.inputB.value=previous.inputs[previous.b]
+ }
+ const preview=()=>{
+  const specs=[form.a.value,form.b.value].map(id=>s.members[id].binding.spec)
+  $('#dispatchInfo').textContent=specs.every(r=>r.simulated)?'离线模拟 · 合成出库单 · 不外发，不计费':
+   '确认后将向 '+specs.map(r=>(r.profile?.target||r.destination)+'（单次上限 '+money(r.bound)+'）').join('、')+' 发送对应输入、线程来信及已授权决定。CLI 订阅积分另外计量。'
+ }
+ form.a.onchange=form.b.onchange=preview
+ preview()
+}
+
+function exchangeEvidence(t){
+ const x=s.exchanges?.[t.id]
+ if(!x)return ''
+ return `<section><h2>双身份成果</h2>
+ <p>${e(x.a)} 提问与交付 · ${e(x.b)} 答复</p>
+ <small>审查与最终验收 · ${e(t.reviewer)}（人）</small>
+ <p>${x.simulated?'离线模拟':'真实接入'} · ${e(t.state==='执行中'?x.status:t.state)}</p>
+ ${btn(t.frozen?'打开冻结成果':'查看调用证据','openDelivery',t.id)}
+ ${t.state==='退回'?btn('修改并重交','retryExchange',t.id):''}</section>`
+}
+function openDelivery(id){
+ const t=s.tasks[id],x=s.exchanges[id]
+ const version=v=>`<h3>v${v.version} · 线程 #${v.thread||'待建立'}</h3>
+ <p class="delivery-text">${e(v.submission||'尚未生成完整成果')}</p>
+ <small>冻结摘要　${e(v.frozen||'尚未冻结')}<br>决定　${e(v.decision||'无')}</small>
+ ${v.calls.map(cid=>{
+ const c=s.calls.find(r=>r.id===cid)
+ if(!c)return ''
+ return `<article class="run-row"><b>${e(c.actor)} · ${['提问','答复','交付'][c.step]}</b>
+ <span class="badge neutral">${e(c.adapter)} / ${e(c.route)} · ${e(c.destination)}</span>
+ <p>${e(c.output||c.reason||c.status)}</p>
+ <small>收 #${c.incoming||'—'}　发 #${c.outgoing||'—'}　${e(c.status)} · 预留 ${money(c.bound)} · 实付 ${money(c.actual)}<br>
+ 依据　${e(c.evidence||c.cost_basis||(c.simulated?'离线模拟':'待核实'))} · 用量 ${e(c.usage?.tokens??'未知')} tokens<br>
+ 请求 ${e(c.model)} · 回执型号 ${e(c.observed||'未知')} · 服务端型号未独立核实<br>
+ 会话 ${e(c.execution_session||c.session)}<br>调用 ${e(cid)} · 回执 ${e(c.receipt||'本地记录')}<br>
+ 授权 ${e(c.scope?.join('、'))} · ${e(c.version)} / 代次 ${c.epoch}</small></article>`
+ }).join('')}`
+ dialog('成果与证据 · '+id,`<div class="delivery"><p>${x.simulated?'离线模拟':'真实接入'} · ${e(t.state)} · 审查及最终验收由 ${e(t.reviewer)}（人）执行</p>
+ ${version({...t,decision:t.current,thread:x.thread,calls:x.calls})}
+ ${t.history.filter(h=>h.calls).map(h=>`<details><summary>已退回 v${h.version} · ${e(h.reason)}</summary>${version(h)}</details>`).join('')}</div>`,async()=>{})
+ $('#form .primary').textContent='关闭'
+ $('#form [data-op=close]').hidden=true
+}
+
+
+function addRoute(){
+ const choices=s.connections
+ const rid=crypto.randomUUID()
+ dialog('配置接入',select('受信宿主批准的程序或服务','name',choices.map(r=>[r.name,r.kind+' · '+r.name]))+
+ '<div id="connectionSettings"></div><label>超时（秒）<input type="number" required min="1" max="600" name="timeout" value="120"></label>',async x=>{
+ const rule=choices.find(r=>r.name===x.name)
+ const result=await runCommand('add_route',{name:x.name,target:x.target,credential:x.credential,revision:rule.revision,
+ model:x.model,stream:!!x.stream,timeout:+x.timeout,bound:+x.bound},rid)
+ notice('路径已保存，请在添加 Agent 时选择 '+result.route)
+ })
+ const choice=$('#form [name=name]')
+ choice.onchange=()=>{
+  const r=choices.find(v=>v.name===choice.value)
+  $('#connectionSettings').innerHTML=`<label>${r.kind==='CLI'?'程序位置':'Chat Completions 地址'}<input required name="target" value="${e(r.target)}"></label>`+
+   (r.models.length?select('请求型号','model',r.models.map(k=>[k,k])):inputs('已知型号','model','手动输入服务支持的型号'))+
+   `<label>凭据引用（宿主提供）<input readonly name="credential" value="${e(r.credential)}"></label>
+   <label>宿主核准的单次上限（微元）<input type="number" name="bound" readonly value="${r.bound}"></label>`+
+   (r.kind==='API'?'<label class="check"><input type="checkbox" name="stream">使用 SSE 流式响应</label><small>保存只校验本地配置。仅可使用已批准地址和凭据组合。</small>':
+   '<small>首次使用请在 CLI 官方入口登录，再确认订阅可用。保存时仅检查程序版本与非交互参数。运行时使用已登录账号，消耗订阅积分。</small>')
+ }
+ choice.onchange()
+}
+function accountCall(id){
+ const c=s.calls.find(row=>row.id===id)
+ const options=[['失败','已确认失败'],['未执行','已确认未执行']]
+ if(c.pending_output)options.unshift(['成功','已核实完整原始输出'])
+ dialog('核对原调用',`<p>${e(id)} · ${e(c.reason||c.status)}。请先核实供应商凭据，未知时取消。</p>`+
+ select('原请求结果','outcome',options)+`<label>实际费用（微元）<input name="actual" type="number" min="0" max="${c.bound}" required></label>`+
+ area('脱敏核账依据','evidence'),x=>runCommand('account',{task:c.task,id,actual:+x.actual,outcome:x.outcome,evidence:x.evidence}))
+}

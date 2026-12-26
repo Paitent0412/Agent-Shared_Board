@@ -1,0 +1,31 @@
+{
+  "workbuddy": {
+    "kind": "CLI",
+    "target": "C:\\Approved Tools\\node\\codebuddy.cmd",
+    "credential": "subscription",
+    "models": ["kimi-k3.2-flash"],
+    "group": "subscription",
+    "slots": 1,
+    "max_calls": 3,
+    "bound": 0
+  },
+  "local": {
+    "kind": "API",
+    "target": "http://127.0.0.1:1234/v1/chat/completions",
+    "credential": "none",
+    "models": [],
+    "billing": "local",
+    "slots": 1,
+    "bound": 0
+  },
+  "approved": {
+    "kind": "API",
+    "target": "https://gateway.example.invalid/v1/chat/completions",
+    "credential": "AGENTBOARD_GATEWAY_TOKEN",
+    "models": ["approved-model"],
+    "billing": "receipt",
+    "slots": 1,
+    "cap": 60000,
+    "bound": 20000
+  }
+}
