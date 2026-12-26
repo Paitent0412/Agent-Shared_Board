@@ -47,6 +47,42 @@ class Interface(unittest.TestCase):
         self.assertRaises(ValueError,Client(self.server.url,"invalid").read)
         self.assertEqual(self.out.read()["tasks"],{})
 
+    def test_roundtable_readonly_scope(self):
+        task = self.owner.send("create",title="议题",executors=["a","b"])["task"]
+        self.owner.send("convene",task,topic="topic",participants=["a","b"],rounds=1,seconds=60,budget=4)
+        self.a.send("opinion",task,meeting=1,round=0,body="unpublished",basis="private-note")
+        for path in ("replay","knowledge"):
+            self.assertRaises(ValueError,self.out.request,path+"?task="+task)
+            self.assertRaises(ValueError,self.a.request,path+"?project=other")
+            for _ in range(5):
+                self.assertRaisesRegex(ValueError,"接口不存在",self.a.request,path,{"action":"approve"})
+        self.assertRaises(ValueError,self.a.request,"knowledge?history=1&task="+task)
+        self.assertRaises(ValueError,self.a.request,"replay?through=-1")
+        self.assertNotIn("unpublished",json.dumps(self.b.request("replay")))
+        self.assertNotIn("unpublished",json.dumps(self.owner.read()))
+        self.b.send("opinion",task,meeting=1,round=0,body="second",basis="evidence")
+        self.assertIn("unpublished",json.dumps(self.b.request("replay?task="+task)))
+        self.assertEqual(self.b.request("knowledge?task="+task),[])
+        n=self.server.revision
+        self.assertEqual(self.a.request("replay"),self.a.request("replay"))
+        self.assertEqual(self.server.revision,n)
+
+    def test_session_bound_to_service_token_not_payload(self):
+        key=self.owner.send("create",title="签署",executors=["a"],reviewer="b",
+                            independent=True,extra=["不同会话"])["task"]
+        self.a.send("claim",key)
+        f=self.issue("a","actual").send("submit",key,body="正文",epoch=1,session="fake")["frozen"]
+        signer=self.issue("b","actual")
+        self.assertRaises(ValueError,signer.send,"review",key,reason="x",frozen=f,session="other")
+        self.b.send("review",key,reason="x",frozen=f)
+        self.assertRaises(ValueError,signer.send,"accept",key,reason="x",frozen=f)
+        self.b.send("accept",key,reason="ok",frozen=f)
+        owner=self.owner.request("replay?task="+key)
+        other=self.a.request("replay?task="+key)
+        self.assertEqual(owner["groups"][0]["missing"],1)
+        self.assertIsNone(other["groups"][0]["missing"])
+        self.assertTrue(other["samples"][0]["complete"])
+
     def test_t2_commit_before_notification(self):
         before=self.b.read()
         last=before["events"][-1]["seq"]

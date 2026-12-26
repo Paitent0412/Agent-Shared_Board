@@ -447,6 +447,48 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(self.act(a,"submit",body="+".join(c["output"] for c in team))["state"],"待审查")
         self.assertRaises(Refused,self.act,b,"submit",body="late")
 
+    def test_real_provider_session_separate_from_ticket(self):
+        jobs=[dict(job=x,write=x+".txt",minutes=60,after=[]) for x in "xy"]
+        k=self.task("AB",slots=2,shared=2,jobs=jobs,extra=["不同会话"])
+        self.enqueue(k,"real")
+        def provider(work):
+            return Answer("17",0,{},execution_session="receipt-"+work.actor)
+        runner=Runner(self.db,"p",{("local",m):provider for m in ("M1","M2")})
+        runner.run_once()
+        a,b=self.snap()["calls"]
+        self.act(b,"submit",body="分工")
+        f=self.act(a,"submit",body="汇总")["frozen"]
+        data=dict(task=k,reason="核对",frozen=f)
+        for session in (a["session"],b["session"],"receipt-A","receipt-B"):
+            self.assertRaises(Refused,self.db.apply,"p","R","review",data,session=session)
+        self.db.apply("p","R","review",data,session="other")
+        self.assertRaises(Refused,self.db.apply,"p","R","accept",data,session="receipt-B")
+
+    def test_managed_missing_receipt_requires_proof(self):
+        k=self.task("A",extra=["不同会话"])
+        self.allocate(k,"no-session")
+        row,=self.snap()["calls"]
+        pending=self.finish(row)
+        self.assertEqual((pending["status"],pending["pending_output"]),("待核账","17"))
+        evidence=dict(outcome="成功",actual=3,evidence="原回执")
+        self.assertRaises(Refused,self.call,"reconcile",row,**evidence)
+        done=self.call("reconcile",row,execution_session="receipt",**evidence)
+        f=self.act(done,"submit",body="汇总")["frozen"]
+        self.assertRaises(Refused,self.db.apply,"p","R","review",dict(task=k,reason="x",frozen=f),session="receipt")
+
+    def test_multiple_confirmed_branch_failures_count_once(self):
+        k=self.parallel_card()
+        self.allocate(k,"failed")
+        rows=self.snap()["calls"]
+        self.assertEqual(len(rows),2)
+        for row in rows:
+            self.call("dispatch",row)
+        for row in rows:
+            self.call("reconcile",row,outcome="失败",actual=1,evidence="确认失败")
+        g,=self.db.inspect("p","owner",k)["groups"]
+        self.assertEqual((g["attempts"]["total"],g["attempts"]["failed"],g["attempts"]["rate"]),(1,1,0))
+        self.assertEqual(g["total"],0)
+
     def test_manual_relay_cannot_promote_to_background(self):
         k=self.task("AB")
         self.control("enqueue",task=k,ticket="poll",level="L1")

@@ -32,6 +32,7 @@ class Answer:
     output: str
     actual: int | None
     usage: dict
+    execution_session: str | None = None
 
 
 class Runner:
@@ -80,7 +81,8 @@ class Runner:
             self.control("finish",task=task,id=call_id,actual=None)
             raise
         # 结果入账失败不能伪装成供应商无答复，再用空回执覆盖。
-        return self.control("finish",task=task,id=call_id,actual=actual,output=output,usage=usage)
+        return self.control("finish",task=task,id=call_id,actual=actual,output=output,usage=usage,
+                            execution_session=getattr(answer,"execution_session",None))
 
     def run_ticket(self,task,ids,results,failures):
         """每完成一笔就重新检查就绪队列，不等待其他无关分支。"""

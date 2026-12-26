@@ -63,6 +63,11 @@ class Handler(BaseHTTPRequestHandler):
             actor,session,generation = s.keys[auth[7:]]
             args = dict(urllib.parse.parse_qsl(route.query))
             require(args.get("project",s.pid)==s.pid,"跨项目请求被拒绝")
+            if self.command=="GET" and route.path in ("/api/replay","/api/knowledge"):
+                options = (dict(query=args.get("q",""),history=args.get("history")=="1")
+                           if route.path=="/api/knowledge" else
+                           dict(through=int(args["through"]) if "through" in args else None))
+                return self.send(s.board.inspect(s.pid,actor,args.get("task"),generation=generation,**options))
             if self.command=="GET" and route.path=="/api/board":
                 with s.changed:
                     if args.get("wait")==str(s.revision):
@@ -70,10 +75,13 @@ class Handler(BaseHTTPRequestHandler):
                     rev=s.revision
                 state=s.board.snapshot(s.pid,actor,int(args.get("after",0)),args.get("task"),generation=generation)
                 return self.send(dict(state,revision=rev))
-            require(self.command=="POST" and route.path=="/api/cmd","接口不存在")
+            require(self.command=="POST","接口不存在")
             size=int(self.headers.get("Content-Length","0"))
             require(0<size<=128000 and self.headers.get_content_type()=="application/json","只接受小型 JSON")
-            body = json.loads(self.rfile.read(size))
+            # 读完已鉴权且限长的请求体再拒绝错误路径，避免 Windows 关闭时丢失错误响应。
+            raw = self.rfile.read(size)
+            require(route.path=="/api/cmd","接口不存在")
+            body = json.loads(raw)
             require(body.get("project",s.pid)==s.pid,"跨项目请求被拒绝")
             result=s.board.apply(s.pid,actor,body["action"],body.get("data",{}),
                                  body["rid"],session=session,generation=generation)

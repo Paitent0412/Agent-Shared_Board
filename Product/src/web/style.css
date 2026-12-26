@@ -242,3 +242,16 @@ canvas{position:sticky;left:0;cursor:pointer}
  .filters small{margin-left:0}
  .queue h2{width:100%}
 }
+
+.records .row{display:flex;align-items:center;gap:10px;padding:10px 0}
+.records .switcher,.records .paper .row{justify-content:space-between}
+.records .tabs{border-bottom:1px solid var(--line);margin-bottom:12px}
+.records .tabs button{flex:1;white-space:nowrap}
+.records select{max-width:min(100%,480px)}
+.records .paper{margin:14px 0;background:white;border:1px solid var(--line);border-radius:12px;padding:16px 20px}
+.records .paper h2{margin:6px 0;font-size:18px}
+.records .paper small{display:block}
+.records .entry,.paper{overflow-wrap:anywhere}
+.records .paper>.entry{margin-top:10px}
+.records .row input{max-width:190px}
+.records p{white-space:pre-wrap}

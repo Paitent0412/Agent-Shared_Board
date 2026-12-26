@@ -8,7 +8,7 @@ const { chromium } = require('playwright')
 
 const root = path.resolve('Workflow/工作记录')
 const run = path.resolve(process.argv[2] || '.')
-assert.ok(['P01/P01-T4','P01/P01-T5','P02/P02-T4','P03/P03-T4'].some(t=>path.dirname(run)===path.join(root,t)), '请指定一次独立运行目录')
+assert.ok(['P01/P01-T4','P01/P01-T5','P02/P02-T4','P03/P03-T4','P04/P04-T4'].some(t=>path.dirname(run)===path.join(root,t)), '请指定一次独立运行目录')
 const work = path.join(run, '临时环境')
 fs.mkdirSync(work, { recursive: true })
 const temp = fs.mkdtempSync(path.join(work, 'browser-'))

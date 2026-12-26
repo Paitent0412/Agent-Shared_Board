@@ -4,6 +4,7 @@ import uuid
 from collections import Counter
 
 from integration import Refused, require
+import review
 
 OPEN = ("在途", "已发送", "待核账")
 PRIVATE = {"configure", "allocate", "dispatch", "finish", "release", "reconcile", "expire",
@@ -44,6 +45,11 @@ def reconcile(row,d):
         row["output"]=row["pending_output"]
     if d["outcome"] in ("成功","已完成"):
         require("output" in d or row.get("output"),"核清成功须提供原回执输出")
+        if "execution_session" in d:
+            require(review.session_key(d["execution_session"]) and
+                    row.get("execution_session",d["execution_session"])==d["execution_session"],
+                    "执行会话为空或与回执不符")
+            row["execution_session"]=d["execution_session"]
     row.pop("pending_output",None)
     row.update(status="已结算",actual=charge,evidence=text(d["evidence"]),
                outcome=d["outcome"],reason="已按凭证核账",closed=time.time())
@@ -499,7 +505,7 @@ class Scheduler:
             who=member["actor"]
             if who not in sessions:
                 sessions[who]=uuid.uuid4().hex
-                t["contributors"].append(dict(id=who,session=sessions[who],model=member["model"]))
+                review.contribute(t,who,sessions[who],member["model"],"allocate")
             session=sessions[who]
             if who==leader:
                 t["session"]=session
@@ -590,6 +596,8 @@ class Scheduler:
             c.update(status="已核销",reason=text(d["reason"]),actual=0)
         elif action=="reconcile":
             reconcile(c,d)
+            if c.get("output") and "不同会话" in t["extra"]:
+                require(c.get("execution_session"),"须核对模型回执中的执行会话")
         else:
             if c["status"]=="已结算":
                 require(type(d.get("actual")) is int and c["actual"]==d["actual"]
@@ -598,7 +606,13 @@ class Scheduler:
             require(c["status"]=="已发送","调用状态不符")
             actual=d.get("actual")
             output=d.get("output")
-            if (type(actual) is not int or not 0<=actual<=c["bound"] or
+            if review.session_key(d.get("execution_session")):
+                c["execution_session"]=d["execution_session"]
+            if "不同会话" in t["extra"] and not c.get("execution_session"):
+                c.update(status="待核账",reason="缺少回执执行会话")
+                if isinstance(output,str) and 0<len(output.strip())<=4000:
+                    c["pending_output"]=output.strip()
+            elif (type(actual) is not int or not 0<=actual<=c["bound"] or
                     not isinstance(output,str) or not 0<len(output.strip())<=4000):
                 c.update(status="待核账",reason="费用或外部结果未知")
                 if isinstance(output,str) and 0<len(output.strip())<=4000:
@@ -606,6 +620,8 @@ class Scheduler:
             else:
                 c.update(status="已结算",actual=actual,usage=d.get("usage"),closed=time.time(),output=output)
         if c["status"]=="已结算" and c.get("output"):
+            if c.get("execution_session"):
+                review.contribute(t,c["actor"],c["execution_session"],c["model"],"provider")
             c.update(delivery="pending" if t["state"]=="执行中" and c["epoch"]==t["epoch"] else "closed")
         self.update_batch(t,q)
         return c.copy()
@@ -653,6 +669,10 @@ class Scheduler:
             self.op.owner()
             row=self.op.find(self.calls,d["id"])
             reconcile(row,d)
+            if row.get("requires_session") and row.get("output"):
+                require(row.get("execution_session"),"须核对模型回执中的执行会话")
+            if row.get("execution_session") and row["actor"] in t["executors"]:
+                review.contribute(t,row["actor"],row["execution_session"],row.get("model"),"provider")
             if (row["outcome"] in ("失败","未执行") and t["state"]=="执行中"
                     and row.get("epoch")==t["epoch"]):
                 t.update(state="等待处理",holder=None,lease=0,epoch=t["epoch"]+1,reason="调用未完成")

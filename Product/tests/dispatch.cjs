@@ -5,7 +5,7 @@ const {once}=require('node:events'),{spawn}=require('node:child_process')
 const {chromium}=require('playwright')
 async function main(){
  const dir=path.resolve(process.argv[2]||'.')
- assert.equal(path.dirname(dir),path.resolve('Workflow/工作记录/P03/P03-T4'))
+ assert.ok(['P03/P03-T4','P04/P04-T4'].some(t=>path.dirname(dir)===path.resolve('Workflow/工作记录',t)))
  const temp=path.join(dir,'临时环境')
  fs.mkdirSync(temp,{recursive:true})
  const work=fs.mkdtempSync(path.join(temp,'runner-'))

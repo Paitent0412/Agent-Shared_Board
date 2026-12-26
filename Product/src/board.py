@@ -10,6 +10,10 @@ from pathlib import Path
 from planner import evaluate
 from integration import Refused, require, Workspace, validate_graph
 import dispatch
+import roundtable
+import knowledge
+import playback
+import review
 
 OWNER = "owner"
 END = ("已完成", "已取消")
@@ -191,6 +195,26 @@ class Board:
             else:
                 op.plan(t)
 
+    def inspect(self, project, actor, task=None, *, generation=None, through=None, query=None, history=False):
+        with self.tx() as c:
+            c.execute("PRAGMA query_only=ON")
+            s, root = self.load(c, project, actor)
+            require(actor==OWNER or generation in (None,s.get("generation",0)), "授权已更新，请重新接入")
+            allowed = {i for i,t in s["tasks"].items() if actor in t["members"] and dispatch.permitted(s,t,actor)}
+            if task:
+                require(task in allowed, "无权读取该任务")
+                allowed = {task}
+            if query is not None:
+                if history:
+                    require(task and actor in (OWNER,s["tasks"][task]["decider"],s["tasks"][task]["reviewer"]),
+                            "仅负责人及签署人可按任务追溯")
+                cmd = Operation(s, root, actor, "", False)
+                return list(knowledge.select(cmd, allowed, history, query))
+            require(through is None or type(through) is int and 0 <= through < 2**63, "无效序号")
+            rows = c.execute("SELECT * FROM events WHERE pid=? AND (? IS NULL OR seq<=?) ORDER BY seq",
+                             (project, through, through))
+            return playback.replay(rows, s, allowed, actor, FINANCE_ACTIONS | dispatch.CONTROL)
+
     def snapshot(self, project, actor=OWNER, after=0, task=None, *, generation=None):
         with self.tx() as c:
             s, root = self.load(c, project, actor)
@@ -200,6 +224,9 @@ class Board:
             if task:
                 require(task in allowed, "无权读取该任务")
                 allowed = {task}
+            s["knowledge"] = list(knowledge.select(Operation(s,root,actor,"",False), allowed))
+            for key in allowed:
+                roundtable.project(s["tasks"][key],actor,time.time())
             Workspace.visible(s, allowed, actor)
             dispatch.visible(s,actor,allowed)
             s["tasks"] = {k:v for k,v in s["tasks"].items() if k in allowed}
@@ -225,6 +252,7 @@ class Board:
                     continue
                 e = dict(row)
                 e["detail"] = json.loads(e["detail"])
+                e["detail"].pop("playback", None)
                 if e["task"] and e["task"] not in allowed:
                     continue
                 if actor not in (OWNER,e["actor"]) and e["detail"].get("private") not in (None,actor):
@@ -232,13 +260,45 @@ class Board:
                 s["events"].append(e)
             return s
 
+    @staticmethod
+    def _review_packet(c, s, actor, task):
+        t = s["tasks"].get(task)
+        require(t and actor==t["reviewer"] and dispatch.permitted(s,t,actor), "无权复核")
+        require(t["state"] in ("待审查","待验收"), "无待复核的冻结版本")
+        rows = c.execute("SELECT * FROM events WHERE pid=? ORDER BY seq",(s["id"],))
+        visible = playback.replay(rows,s,{task},actor,FINANCE_ACTIONS | dispatch.CONTROL)["events"]
+        # 本次复核调用会在取包后结算，财务事件不进入业务复核包。
+        events = [event for event in visible if event["action"] not in FINANCE_ACTIONS]
+        packet = dict(project=s["id"],task=task,reviewer=actor,state=t["state"],
+                      frozen=t["frozen"],submission=t["submission"],criteria=t["criteria"],events=events)
+        return dict(packet,trace=digest(packet))
+
+    def review_packet(self, project, actor, task):
+        with self.tx() as c:
+            c.execute("PRAGMA query_only=ON")
+            s, _ = self.load(c,project,actor)
+            return self._review_packet(c,s,actor,task)
+
+    def record_verdict(self, packet, reply, session, rid=None):
+        """受信宿主完成费用核对后，用本次回执会话提交意见。退回是正常结果。"""
+        require(review.session_key(session), "缺少实际复核会话")
+        body = dict(packet)
+        trace = body.pop("trace",None)
+        require(trace==digest(body), "复核材料已更改")
+        action, reason = review.verdict(reply)
+        return self.apply(packet["project"],packet["reviewer"],action,
+                          dict(task=packet["task"],frozen=packet["frozen"],trace=trace,reason=reason),
+                          rid=rid,session=session)
+
     def apply(self, project, actor, action, data, rid=None, session="local", *, internal=False,generation=None):
         # 私有入账的结果也不能通过客户端重放请求编号读取。
         require(isinstance(data,dict),"请求格式无效")
         if action in INTERNAL:
             require(internal, "不接受客户端直接入账")
         rid = string(rid or uuid.uuid4().hex,128)
-        fp = digest([action,data])
+        session = string(session,256)
+        fp = digest([action,data,session] if action in review.WRITES | {"claim","review","accept","return"}
+                    else [action,data])
         with self.tx(True) as c:
             s, root = self.load(c, project, actor)
             require(actor==OWNER or generation in (None,s.get("generation",0)), "授权已更新，请重新接入")
@@ -251,19 +311,35 @@ class Board:
                 return json.loads(prev["result"])
             if action == "heartbeat":
                 s["heartbeats"][actor] = time.time()
+                self.refresh(c,s,root)
                 result = {}
             else:
                 cmd = Operation(s,root,actor,session,internal)
                 if action in ("allocate","dispatch","create","reopen"):
                     cmd.peer_calls=[call for row in c.execute("SELECT state FROM projects WHERE pid<>?",(project,))
                                     for call in json.loads(row["state"])["calls"] if call.get("group")]
+                before = playback.frames(cmd)
+                if action in ("review","accept","return"):
+                    task = data["task"]
+                    t = s["tasks"].get(task)
+                    require(t and actor==t["reviewer"], "未获该任务的签署授权")
+                    if "不同会话" in t["extra"]:
+                        review.recover(c,s,t)
+                    if "trace" in data:
+                        packet = self._review_packet(c,s,actor,task)
+                        require(packet["trace"]==data["trace"],"回放已变更，请重新复核")
                 result = cmd.run(action,data)
-                detail = dict(cmd.audit, session=session, result=result)
+                if action in review.WRITES:
+                    t = s["tasks"][cmd.key]
+                    require("不同会话" not in t["extra"] or review.session_key(session), "请提供实际贡献会话")
+                    review.contribute(t,actor,session,s["members"][actor]["model"],action)
+                if action in ("configure","limit","pause","enqueue","reconcile","release","finish","handoff","relay"):
+                    self.refresh(c,s,root)
+                detail = dict(cmd.audit, session=session, result=result,
+                              playback=playback.record(cmd,before,action,data,result))
                 c.execute("INSERT INTO events(pid,task,actor,at,action,detail) VALUES(?,?,?,?,?,?)",
                           (project,cmd.key,actor,time.time(),action,packed(detail)))
                 c.execute("INSERT INTO receipts VALUES(?,?,?,?,?)",(project,actor,rid,fp,packed(result)))
-            if action in ("configure","limit","pause","heartbeat","enqueue","reconcile","release","finish","handoff","relay"):
-                self.refresh(c,s,root)
             c.execute("UPDATE projects SET state=? WHERE pid=?", (packed(s),project))
             return result
 
@@ -276,12 +352,16 @@ class Board:
         dispatch = self.apply(project,actor,"start",dict(task=task,id=call_id),session=session,internal=True)
         require(dispatch["status"]=="已发送",dispatch.get("reason","停派"))
         try:
-            output, actual, usage = provider()
+            answer = tuple(provider())
+            require(len(answer) in (3,4),"回执格式无效")
+            output, actual, usage = answer[:3]
+            execution = answer[3] if len(answer)==4 else None
         except Exception:
             self.apply(project,actor,"settle",dict(task=task,id=call_id,actual=None,usage={}),
                        session=session,internal=True)
             raise
         receipt = self.apply(project,actor,"settle",dict(task=task,id=call_id,actual=actual,usage=usage,
+                             execution_session=execution,
                              output=output if isinstance(output,str) else None),
                              session=session,internal=True)
         require(receipt["status"]=="已结算","费用待核账，结果暂不释放")
@@ -334,7 +414,7 @@ class Operation:
     def active(self, t, d):
         require(t["state"]=="执行中" and t["holder"]==self.a and type(d.get("epoch")) is int
                 and t["epoch"]==d["epoch"]
-                and t.get("session",self.session)==self.session
+                and (not t.get("needs") or t.get("session")==self.session)
                 and t["lease"]>time.time(), "无有效执行权或代次已过期")
 
     def create(self, d):
@@ -367,13 +447,15 @@ class Operation:
                  extra=d.get("extra",[]),version=0,contributors=[],jobs=jobs,slots=d.get("slots",1),
                  shared=d.get("shared",1),linked=bool(d.get("linked")),deadline=d.get("deadline",1440),
                  effort=d.get("effort",10000),cap=None,paused=False,reason="",frozen=None,
-                 current=None,progress="尚未开始",created=time.time(),signatures=[])
+                 current=None,progress="尚未开始",created=time.time(),signatures=[],tracked_sessions=True)
         require(set(t["extra"]) <= {"不同型号","不同会话"} and (independent or not t["extra"]), "加严规则无效")
         for field in ("slots","shared","deadline","effort"):
             amount(t[field])
         inherit = d.get("inherit", True)
         require(type(inherit) is bool, "继承决定须为布尔值")
         t.update(inherit=inherit, notices={}, history=[])
+        for field in ("type","difficulty","conditions"):
+            t[field] = string(d.get(field,"未知"), 80)
         if "needs" in d:
             t["needs"]=dispatch.needs(d["needs"])
             require(all(isinstance(j["write"],str) for j in jobs),"资源名必须是字符串")
@@ -418,6 +500,7 @@ class Operation:
                     pending.append(k)
         for i in sorted(affected):
             t = self.tasks[i]
+            roundtable.supersede(self.s, t, self.decision(t))
             prior = before[i]
             # 首次决定可直接用于尚无成果的活动任务。
             files = [f for f in self.s["files"] if f["task"]==i and f["decision"]==prior]
@@ -523,7 +606,7 @@ class Operation:
         return row
 
     def check_limit(self,t,bound,skip=None):
-        require(not self.s["paused"] and not t["paused"] and t["state"] not in END,"任务已暂停或结束")
+        require(not self.s["paused"] and not t["paused"] and t["state"] not in (*END,"退回"),"任务已暂停、退回或结束")
         require(not any(x["status"]=="待核账" for x in self.s["calls"]),"存在待核账调用")
         used = [x for x in self.s["calls"] if x is not skip and x["status"] in ("已结算","在途","已发送")]
         def charge(x):
@@ -556,7 +639,9 @@ class Operation:
         if op=="reserve":
             require(not any(x["id"]==d["id"] for x in calls),"调用编号已用，禁止重发")
             row = dict(id=d["id"],task=self.key,bound=d.get("bound"),retry_of=d.get("retry_of"),
-                       actor=self.a,actual=None,status="在途",epoch=t["epoch"])
+                       actor=self.a,model=s["members"][self.a]["model"],actual=None,status="在途",epoch=t["epoch"])
+            if t["state"]=="执行中" and self.a in t["executors"] and "不同会话" in t["extra"]:
+                row["requires_session"]=True
             try:
                 if d.get("retry_of"):
                     prev = self.find(calls,d["retry_of"])
@@ -587,7 +672,12 @@ class Operation:
             if isinstance(output,str) and 0<len(output.strip())<=4000:
                 row["pending_output"]=output.strip()
             needs_result=t["state"]=="执行中" and row.get("epoch")==t["epoch"]
-            if type(cost) is not int or not 0<=cost<=row["bound"] or (needs_result and not row.get("pending_output")):
+            if (needs_result or row.get("requires_session")) and self.a in t["executors"] and review.session_key(d.get("execution_session")):
+                row["execution_session"]=d["execution_session"]
+                review.contribute(t,self.a,row["execution_session"],row.get("model"),"provider")
+            if row.get("requires_session") and not row.get("execution_session"):
+                row.update(status="待核账", reason="缺少回执执行会话")
+            elif type(cost) is not int or not 0<=cost<=row["bound"] or (needs_result and not row.get("pending_output")):
                 row["status"]="待核账"
             else:
                 row.update(status="已结算",actual=cost,usage=d["usage"])
@@ -637,12 +727,16 @@ class Operation:
             return self.finance(op,t,d)
         if op in ("post","receipt","resolve"):
             return self.message(op,t,d)
+        if op in ("withdraw","correct","expire_memory"):
+            return knowledge.change(self,t,op,d)
         require(state not in END, "任务已终止")
         require(op in ("cancel","block") or not (s["paused"] or t["paused"]), "已暂停")
         if op in ("claim","review","accept"):
             require(a not in t.get("notices",{}),"请先逐级确认最新变更通知")
         if op in Workspace.actions:
             return Workspace(self).run(op,t,d)
+        if op in roundtable.ACTIONS:
+            return roundtable.run(self,t,op,d)
         if op=="propose":
             row = dict(task=self.key,id=len(s["proposals"])+1,by=a,body=string(d["body"]),status="提案")
             s["proposals"].append(row)
@@ -652,6 +746,8 @@ class Operation:
             sig = self.signer(t,"decider")
             p = self.find(s["proposals"],d["proposal"])
             require(p["status"]=="提案","该提案已经裁决")
+            if p.get("meeting"):
+                require(p["base"]==self.decision(t), "会议依据已过期")
             p.update(status="通过" if op=="approve" else "驳回",signature=sig)
             if op=="approve":
                 before={i:self.decision(x) for i,x in self.tasks.items()}
@@ -662,8 +758,7 @@ class Operation:
                 s["decisions"].append(row)
                 t["current"] = key
                 self.invalidate(before,key)
-                s["knowledge"].append(dict(id=len(s["knowledge"])+1,task=self.key,source=key,
-                                           scope=self.key,version=version,body=p["body"]))
+                knowledge.publish(s,t,"决定",key,p["body"],sig)
             return dict(proposal=p["id"],status=p["status"],decision=t["current"])
         if op=="override":
             self.owner()
@@ -682,7 +777,7 @@ class Operation:
             check_member(s,t["decider"])
             t.update(state="执行中",holder=a,epoch=t["epoch"]+1,lease=time.time()+86400,
                      version=t["version"]+1,reason="",progress="已认领")
-            t["contributors"].append(dict(id=a,session=self.session,model=s["members"][a]["model"]))
+            review.contribute(t,a,self.session,s["members"][a]["model"],"claim")
         elif op=="cancel":
             self.owner()
             t.update(state="已取消",epoch=t["epoch"]+1,holder=None,lease=0,reason=string(d["reason"]))
@@ -724,11 +819,10 @@ class Operation:
                     if child["parent"]==item["id"] for v in contributors(child)]
             people = contributors(t)
             if t["independent"]:
-                require(all(p["id"]!=a for p in people),"执行者不得独立签署")
-                for key, field in (("不同型号","model"),("不同会话","session")):
-                    if key in t["extra"]:
-                        require(sig[field] and all(p[field] and p[field]!=sig[field] for p in people),
-                                "不满足复核加严规则")
+                review.independent(people,sig,t["extra"])
+            if "trace" in d:
+                sig["trace"]=d["trace"]
+                self.audit["trace"]=d["trace"]
             sig.update(action=op,independent=t["independent"],basis=t["basis"],contributors=people,
                        reason=string(d["reason"]),frozen=t["frozen"])
             if op=="return":
@@ -739,6 +833,8 @@ class Operation:
                 require(not any(m["task"]==self.key and m["assignee"] and not m["resolved"]
                                 for m in s["messages"]),"有未解决问题")
                 t["state"]="待验收" if op=="review" else "已完成"
+                if op=="accept":
+                    knowledge.publish(s,t,"成果",t["frozen"],t["submission"],sig)
             t["signatures"].append(sig)
             self.audit["frozen"] = t["frozen"]
         else:

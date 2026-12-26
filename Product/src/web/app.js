@@ -49,6 +49,7 @@ function create(){
  dialog('新建任务',inputs('任务名称','title','例如 核对接口单位')+area('验收条件','criteria')+
  select('父任务','parent',choices(tasks().filter(t=>!ended(t)&&!['待审查','待验收'].includes(t.state))))+select('前置任务','dep',choices(tasks()))+
  inputs('预计工时（分钟）','minutes','','20','number')+
+ `<details><summary>绩效分组</summary>${inputs('任务类型','type','','未知')}${inputs('难度','difficulty','','未知')}${inputs('资源条件','conditions','','未知')}</details>`+
  `<details><summary>执行与复核</summary>${select('执行者','executor',options(Object.keys(s.members)))}${select('决定者','decider',options(Object.keys(s.members)))}${select('复核者','reviewer',options(Object.keys(s.members)))}<label class="check"><input type="checkbox" name="independent">必须由不同身份复核</label><small>单人模式允许自检。强制复核缺人时，任务会进入等待。</small></details>`,
  async x=>{
    const out=await send('create',{...x,executors:[x.executor],independent:!!x.independent,depends:x.dep?[x.dep]:[],
@@ -522,13 +523,118 @@ function initBoard(){
  }
 }
 
+let recordTab='决定',recordTask='',cutoff='',term=''
+const recordTabs=['决定','圆桌','有效记忆','只读回放']
+function records(){
+ const t=s.tasks[recordTask]||current()||tasks()[0]
+ recordTask=t?.id
+ const header=`<section class="page records"><h1>决定与知识</h1>
+ <div class="row tabs">${recordTabs.map(x=>btn(x,'recordTab',x,x===recordTab?'primary':'')).join('')}</div>`
+ if(recordTab==='决定')return header+proposals()+'</section>'
+ if(!t)return header+empty('暂无任务','请先建立任务。')+'</section>'
+ const choose=dropdown('recordTask','选择任务',tasks().map(k=>[k.id,k.id+' · '+k.title]),t.id)
+ const trace=recordTab==='只读回放'
+ const content=trace?`<div class="row"><label>截至事件 <input id="through" type="number" min="0" placeholder="最新" value="${e(cutoff)}"></label>
+ ${btn('回放此任务','play',t.id)}${btn('全项目统计','play')}</div><section id="report" aria-live="polite"><p>按事件序号查阅，不会重发请求。</p></section>`:
+ recordTab==='圆桌'?meetings(t):memories(t)
+ return header+`<div class="row switcher">${choose}<small>裁决 · ${e(t.decider)}　复核 · ${e(t.reviewer)}</small></div>${content}</section>`
+}
+function meetings(t){
+ const items=t.meetings||[],m=items.at(-1)
+ const active=!paused(t)&&!ended(t)&&!['待审查','待验收'].includes(t.state)
+ const start=active&&(owner()||t.decider===s.me)&&(!m||m.stop&&(!m.round||m.minutes||m.superseded))
+ const summary=`<div class="row"><small>独立提交 → 公开质询 → 纪要 → 提案裁决</small>${start?btn('召集圆桌','convene',t.id,'primary'):''}</div>`
+ return summary+([...items].reverse().map(a=>{
+  const ready=a===m&&active&&!a.stop&&a.participants.includes(s.me)&&!a.entries.some(v=>v.by===s.me&&v.round===a.round)
+  const notes=a.minutes
+  const write=a===m&&active&&a.stop&&!a.superseded&&a.round&&!notes&&s.me===t.decider
+  return `<article class="paper"><div class="row"><h2>#${a.id} · ${e(a.topic)}</h2>${badge(a.stop||a.phase)}</div>
+  <small>${e(a.participants.join('、'))} · 质询 ${a.round}/${a.rounds} 轮 · 发言预算 ${a.budget} 次 · 截止 ${date(a.deadline)}</small>
+  ${!a.round?'<p>盲交期间只显示自己的稿件。未收齐即停止的稿件不公开。</p>':''}
+  ${a.entries.map(v=>`<div class="entry"><b>${e(v.by)} · ${v.round?'第 '+v.round+' 轮质询':'独立意见'}</b><p>${e(v.body)}</p><small>依据 · ${e(v.basis)}</small></div>`).join('')}
+  ${notes?`<h3>纪要 · ${e(notes.signer.id)}</h3><p>共识 · ${e(notes.consensus)}</p><p>分歧 · ${e(notes.dispute)}</p><p>依据 · ${e(notes.basis)}</p>
+  ${notes.pending.map(i=>`<p>待决 · ${e(i.body)} → ${e(i.owner)}</p>`).join('')}
+  <small>候选 ${notes.candidates.map(id=>'#'+id).join('、')} · 请在「决定」中单独裁决</small>`:''}
+  <div class="actions">${ready?btn(a.round?'提交质询':'独立提交',a.round?'challenge':'opinion',t.id,'primary'):''}
+  ${write?btn('整理纪要','minutes',t.id,'primary'):''}</div></article>`
+ }).join('')||empty('暂无圆桌','需要至少两个获授权的参会身份。'))
+}
+function memoryRows(rows,history=false){
+ return rows.map(k=>{
+  const t=s.tasks[k.task],edit=!history&&s.me===(k.kind==='决定'?t.decider:t.reviewer)
+  return `<article class="paper"><div class="row"><b>#${k.id} · ${e(k.kind)} v${k.version} · 摘要 ${k.revision||1}</b>${badge(k.status)}</div>
+  <p>${e(k.body)}</p><small>适用 ${e(k.scope)} · 来源 ${e(k.source)} · 签署 ${e(k.signer||'未知')}${k.expires?' · 到期 '+date(k.expires):''}</small>
+  ${history?(k.changes||[]).map(x=>`<p>${e(x.signer.id)} · ${e(x.reason)}</p>`).join(''):''}
+  ${edit?'<div class="actions">'+btn('纠错摘录','correct',k.id)+btn('设置过期','expire_memory',k.id)+btn('撤回','withdraw',k.id)+'</div>':''}</article>`
+ }).join('')||empty('没有匹配的知识','通过裁决或验收后自动生成。')
+}
+function memories(t){
+ const allowed=owner()||[t.decider,t.reviewer].includes(s.me)
+ return `<div class="row"><input id="term" type="search" value="${e(term)}" placeholder="检索有效摘要" aria-label="检索有效摘要">
+ ${allowed?btn('追溯历史','past',t.id):''}</div><section id="matches">${memoryRows(related(s.knowledge,t).filter(k=>k.body.includes(term)))}</section>`
+}
+function timeline(data){
+ const number=x=>x==null?'未知':Number(x.toFixed(3))
+ const percent=x=>x==null?'未知':number(x*100)+'%'
+ return data.groups.map(g=>`<article class="paper"><b>${e(g.type||'未知')} · ${e(g.difficulty||'未知')} · ${e(g.models.join('、'))}</b>
+ <small>${e(g.resources||'未知')}${g.slots!=null?' · 槽位 '+g.slots+' / 共享 '+g.shared:''}</small>
+ <h2>结案通过率 ${percent(g.rate)}（${g.passed} / ${g.total}）</h2>
+ <p>已取消 ${g.cancelled} · 已阻塞 ${g.blocked} · 其他未结 ${g.pending}</p>
+ <h2>尝试通过率 ${percent(g.attempts.rate)}（${g.attempts.passed} / ${g.attempts.total}）</h2>
+ <p>失败 ${g.attempts.failed} 次 · 退回 ${g.attempts.returned} 次 · 执行失败 ${g.attempts.execution_failed} 次 · 历史不全 ${g.attempts.unknown_tasks} 项</p>
+ <small>同一代次的失败只计一次。以下合计仅含已结案任务。</small>
+ <p>合计历时 ${number(g.seconds)} 秒 · 合计等待 ${number(g.wait)} 秒 · 人员身份操作 ${number(g.manual)} 次</p>
+ ${owner()?'<p>合计 '+money(g.actual)+' · 缺费用 '+g.missing+' 笔任务 · 单次成功 '+(g.unit==null?'未知':money(Math.round(g.unit)))+'</p>':''}</article>`).join('')+
+ (data.events.map(v=>`<div class="entry"><small>#${v.seq} · ${date(v.at)} · ${e(v.task)} · ${e(v.actor)}</small>
+ <p><b>${e(ops[v.action]||v.action)}</b>　${e(v.state||'未知')} ${e(v.decision||'')} ${e(v.reason||'')}</p>
+ ${(v.published||[]).map(x=>`<p>${e(x.by)} · ${e(x.body)} · ${e(x.basis)}</p>`).join('')}
+ ${v.challenge?'<p>'+e(v.challenge.body)+'</p>':''}
+ ${v.minutes?'<p>分歧 · '+e(v.minutes.dispute)+'　依据 · '+e(v.minutes.basis)+'</p>':''}
+ ${v.basis?'<p>'+e(v.basis)+'</p>':''}
+ ${Object.entries(v.ledger||{}).map(([id,c])=>`<small>${e(id)} · ${e(c.status)} · ${money(c.actual)}</small>`).join('')}</div>`).join('')||empty('该区间没有可见事件'))
+}
+async function recordAction(op,id){
+ const t=s.tasks[recordTask],m=t?.meetings?.at(-1),task=t?.id
+ if(op==='recordTab'){recordTab=id;return render()}
+ if(op==='play'){
+  const target=$('#report')
+  cutoff=$('#through').value
+  target.textContent='读取事件…'
+  const data=await api('replay?task='+encodeURIComponent(id)+(cutoff?'&through='+encodeURIComponent(cutoff):''))
+  if(target.isConnected)target.innerHTML=timeline(data)
+  return
+ }
+ if(op==='past'){
+  const rows=await api('knowledge?history=1&task='+encodeURIComponent(task))
+  if(recordTask===task&&recordTab==='有效记忆')dialog('历史记录 · '+task,memoryRows(rows,true),async()=>{})
+  return
+ }
+ if(op==='convene')return dialog('召集圆桌',inputs('议题','topic')+
+   inputs('参会身份（逗号分隔）','people','',t.members.filter(k=>!t.independent||k!==t.reviewer).join(','))+
+   inputs('质询轮数','rounds','','1','number')+inputs('总发言预算（含独立稿）','budget','','10','number')+
+   inputs('时限（秒）','seconds','','900','number'),x=>send(op,{task,topic:x.topic,
+    participants:x.people.split(/[,，]/).map(k=>k.trim()),rounds:+x.rounds,budget:+x.budget,seconds:+x.seconds}))
+ if(op==='minutes')return dialog('整理纪要',area('共识','consensus')+area('分歧','dispute')+area('依据','basis')+
+  '<label>待决项（每行一项，格式为 处理人|内容）<textarea name="items"></textarea></label>',
+  x=>send(op,{...x,task,meeting:m.id,pending:x.items.split(/\n/).filter(v=>v.trim()).map(line=>{
+   const [who,...body]=line.split('|')
+   return {owner:who.trim(),body:body.join('|').trim()}
+  })}))
+ if(['opinion','challenge'].includes(op))return dialog(ops[op],area(m.round?'公开质询':'候选提案正文')+area('依据','basis'),
+  x=>send(op,{...x,task,meeting:m.id,round:m.round}))
+ const extra=op==='correct'?area('签署原文中的连续摘录（至多 500 字）'):op==='expire_memory'?inputs('到期时间','until','','','datetime-local'):''
+ return dialog(ops[op],extra+area('理由','reason'),x=>send(op,{...x,task,id:+id,expires:x.until?Math.floor(Date.parse(x.until)/1000):undefined}))
+}
+const recordOps={convene:'召集圆桌',opinion:'独立提交',challenge:'公开质询',minutes:'整理纪要',withdraw:'撤回摘要',correct:'纠错摘录',expire_memory:'设置过期'}
+Object.assign(ops,recordOps)
+
 function render(keep=false){
  const q=queues(),app=$('#app'),y=window.scrollY,positions=new Map()
  const active=document.activeElement
  const regions='.list,.detail,.evidence,#feed,#axis,.live'
  if(keep)for(const el of app.querySelectorAll(regions))positions.set(el.id||el.className,[el.scrollLeft,el.scrollTop])
  const opened=keep?[...app.querySelectorAll('details[open]')].map(el=>el.querySelector('summary').textContent):[]
- const pages=[()=>workspace(q),board,inbox,()=>`<section class="page"><h1>决定与知识</h1>${proposals()}</section>`,costs]
+ const pages=[()=>workspace(q),board,inbox,records,costs]
  app.innerHTML=`<header><div class="logo">${icon(0)}Agent工作台</div>
  <span class="project" title="${e(s.title)}">${e(s.title)} · 本机</span>
  <nav class="${menu?'expanded':''}">${nav.map((x,i)=>`<button data-op="view" data-id="${i}" ${view===i?'aria-current="page"':''}>${x}${i===2?` <b>${q.get('待确认').length}</b>`:''}</button>`).join('')}</nav>
@@ -608,6 +714,8 @@ function applySnapshot(data,force=false){
  const old=s
  online=true
  if(!force&&old?.revision===data.revision&&old.online.join()===data.online.join()&&
+  old.knowledge.length===data.knowledge.length&&
+  !tasks().some(t=>t.meetings?.at(-1)?.phase!==data.tasks[t.id]?.meetings?.at(-1)?.phase)&&
   old.files.every((f,i)=>f.integrity===data.files[i]?.integrity)&&
   !tasks().some(t=>t.holder===s.me&&t.lease<=Date.now()/1000&&t.id===selected&&$('.detail [data-op="block"]'))&&
   !(view===1&&filters.window&&chart.items.some(m=>m.at<Date.now()/1000-2700))){
@@ -618,9 +726,16 @@ function applySnapshot(data,force=false){
  render(!!old)
  animate(old)
 }
+document.addEventListener('input',ev=>{
+ if(ev.target.id==='term'){
+  term=ev.target.value
+  $('#matches').innerHTML=memoryRows(s.knowledge.filter(k=>k.task===recordTask&&k.body.includes(term)))
+ }
+})
 document.addEventListener('change',ev=>{
  const {id,value}=ev.target
  if(id==='filter'){filter=value;selected=null}
+ else if(id==='recordTask'){recordTask=value;term='';cutoff=''}
  else if(id==='order')order=value
  else if(Object.hasOwn(filters,id))filters[id]=value
  else return
@@ -635,6 +750,7 @@ document.addEventListener('click',async ev=>{
  const {op,id}=button.dataset,t=current(),base={task:t?.id,epoch:t?.epoch,frozen:t?.frozen}
  try{
   if(op==='close')return $('#modal').close()
+  if(['play','past','recordTab'].includes(op)||Object.hasOwn(recordOps,op))return await recordAction(op,id)
 
   if(op==='menu'){menu=!menu;drawer=false;return render(true)}
   if(op==='drawer'){drawer=!drawer;menu=false;return render(true)}
